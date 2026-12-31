@@ -4,13 +4,25 @@ Android-first Kotlin Multiplatform client for one newest-first timeline across m
 
 ## Build
 
-Requires JDK 11+ and Android SDK Platform 35. With Gradle installed:
+Requires JDK 21 and Android SDK Platform 35. Use the checked-in Gradle 8.14.3 wrapper:
 
 ```sh
-gradle :composeApp:testDebugUnitTest :composeApp:assembleDebug
+./gradlew :composeApp:testDebugUnitTest :composeApp:assembleDebug
 ```
 
 The KMP module also declares iOS framework targets. Android builds use the Android Ktor engine; iOS uses Darwin. An iOS host app must register the `mastosky` URL scheme and forward `mastosky://oauth` callbacks to `receiveOAuthCallbackFromHost`.
+
+## Build a debug APK
+
+The versioned Metafac factory lives in `.metafac/apk-factory/`. With Rust 1.85+, JDK 21, and Android SDK Platform 35 installed, run from the repository root:
+
+```sh
+cargo run --locked --manifest-path .metafac/apk-factory/Cargo.toml
+```
+
+It runs the fixed Android unit-test task, assembles the debug APK, then verifies the APK file exists and is non-empty. The output is `composeApp/build/outputs/apk/debug/composeApp-debug.apk`. No arbitrary Gradle task arguments are accepted. Build logs are retained by Metafac and referenced on failure.
+
+The GitHub Actions **Build debug APK** workflow runs only when manually dispatched. On success it uploads the debug APK as a seven-day artifact. It does not sign a release APK or install to a device.
 
 ## Connect and manage accounts
 
