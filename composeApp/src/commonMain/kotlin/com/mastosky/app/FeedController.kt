@@ -2,17 +2,18 @@ package com.mastosky.app
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.datetime.Clock
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 data class FeedUiState(
     val accounts: List<SocialAccount> = loadAccounts(),
     val posts: List<TimelinePost> = emptyList(),
-    val markers: Map<String, ReadMarker> = loadReadMarkers(),
+    val readPosts: Set<ReadPost> = loadReadPosts(),
     val loading: Boolean = false,
     val error: String? = null,
 ) {
-    val timeline: TimelineState get() = TimelineState(posts, markers)
+    val timeline: TimelineState get() = TimelineState(posts, readPosts)
 }
 
 class FeedController(private val api: SocialApi = SocialApi()) {
@@ -21,20 +22,25 @@ class FeedController(private val api: SocialApi = SocialApi()) {
 
     suspend fun refresh() {
         if (_state.value.loading) return
-        _state.value = _state.value.copy(loading = true, error = null)
+        val now = Clock.System.now().toEpochMilliseconds()
+        val cutoff = now - READ_RETENTION_MILLIS
         val current = _state.value
+        val recentReads = current.readPosts.filter { it.createdAtEpochMillis >= cutoff }.toSet()
+        if (recentReads != current.readPosts) saveReadPosts(recentReads)
+        _state.value = current.copy(loading = true, error = null, readPosts = recentReads)
+        val refreshed = _state.value
         val loaded = mutableListOf<TimelinePost>()
         val refreshedAccounts = mutableListOf<SocialAccount>()
         val errors = mutableListOf<String>()
-        for (account in current.accounts) {
+        for (account in refreshed.accounts) {
             try {
-                val feed = api.fetchFeed(account, current.markers[account.id])
+                val feed = api.fetchFeed(account, cutoff)
                 refreshedAccounts += feed.account
                 loaded += feed.posts
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 refreshedAccounts += account
-                loaded += current.posts.filter { it.accountId == account.id }
+                loaded += refreshed.posts.filter { it.accountId == account.id }
                 errors += "${account.label}: ${failure.message ?: "Could not refresh feed."}"
             }
         }
@@ -117,12 +123,12 @@ class FeedController(private val api: SocialApi = SocialApi()) {
             revokeWarning = "Removed from this device, but provider sign-out failed: ${failure.message ?: "unknown error"}"
         }
         val accounts = _state.value.accounts.filterNot { it.id == account.id }
-        val markers = _state.value.markers - account.id
+        val readPosts = _state.value.readPosts.filterNot { it.accountId == account.id }.toSet()
         saveAccounts(accounts)
-        saveReadMarkers(markers)
+        saveReadPosts(readPosts)
         _state.value = _state.value.copy(
             accounts = accounts,
-            markers = markers,
+            readPosts = readPosts,
             posts = _state.value.posts.filterNot { it.accountId == account.id },
             loading = false,
             error = revokeWarning,
@@ -139,9 +145,9 @@ class FeedController(private val api: SocialApi = SocialApi()) {
     fun markRead(post: TimelinePost, sources: List<PostSource> = post.sources) {
         val current = _state.value
         val next = current.timeline.markRead(post, sources)
-        if (next.markers != current.markers) {
-            saveReadMarkers(next.markers)
-            _state.value = current.copy(markers = next.markers)
+        if (next.readPosts != current.readPosts) {
+            saveReadPosts(next.readPosts)
+            _state.value = current.copy(readPosts = next.readPosts)
         }
     }
 

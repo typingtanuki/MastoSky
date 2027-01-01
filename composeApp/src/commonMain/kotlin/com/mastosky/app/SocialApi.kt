@@ -21,6 +21,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -32,7 +33,6 @@ private val apiJson = Json { ignoreUnknownKeys = true }
 private const val BLUESKY_API = "https://bsky.social/xrpc"
 private const val MASTODON_REDIRECT_URI = "mastosky://oauth"
 private const val PAGE_SIZE = 40
-private const val MAX_RESUME_PAGES = 10
 
 expect fun createSocialHttpClient(): HttpClient
 
@@ -157,11 +157,7 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
             account.oauthClientSecret,
         )
         SocialService.BLUESKY -> {
-            val payload = postJson(
-                "$BLUESKY_API/com.atproto.server.refreshSession",
-                emptyJsonObject(),
-                account.refreshToken,
-            ).jsonObject
+            val payload = refreshBlueskySession(account.refreshToken)
             account.copy(
                 accessToken = payload.string("accessJwt") ?: error("Bluesky did not renew the session."),
                 refreshToken = payload.string("refreshJwt") ?: account.refreshToken,
@@ -188,11 +184,8 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
                 var token = account.accessToken
                 var response = deleteBlueskySession(token)
                 if (response.status.value == 401 && account.refreshToken.isNotBlank()) {
-                    token = postJson(
-                        "$BLUESKY_API/com.atproto.server.refreshSession",
-                        emptyJsonObject(),
-                        account.refreshToken,
-                    ).jsonObject.string("accessJwt") ?: error("Bluesky could not renew the session for sign-out.")
+                    token = refreshBlueskySession(account.refreshToken).string("accessJwt")
+                        ?: error("Bluesky could not renew the session for sign-out.")
                     response = deleteBlueskySession(token)
                 }
                 if (response.status.value !in 200..299) {
@@ -202,9 +195,9 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
         }
     }
 
-    suspend fun fetchFeed(account: SocialAccount, marker: ReadMarker?): AccountFeed = when (account.service) {
-        SocialService.MASTODON -> fetchMastodon(account, marker)
-        SocialService.BLUESKY -> fetchBluesky(account, marker)
+    suspend fun fetchFeed(account: SocialAccount, cutoffEpochMillis: Long): AccountFeed = when (account.service) {
+        SocialService.MASTODON -> fetchMastodon(account, cutoffEpochMillis)
+        SocialService.BLUESKY -> fetchBluesky(account, cutoffEpochMillis)
     }
     suspend fun fetchComments(account: SocialAccount, postId: String): List<TimelineComment> =
         when (account.service) {
@@ -233,12 +226,10 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
         }
 
 
-    private suspend fun fetchMastodon(account: SocialAccount, marker: ReadMarker?): AccountFeed {
+    private suspend fun fetchMastodon(account: SocialAccount, cutoffEpochMillis: Long): AccountFeed {
         val collected = mutableListOf<TimelinePost>()
         var maxId: String? = null
-        var pageNumber = 0
-        var keepPaging = true
-        while (keepPaging && pageNumber < MAX_RESUME_PAGES) {
+        while (true) {
             val url = buildString {
                 append(account.baseUrl).append("/api/v1/timelines/home?limit=").append(PAGE_SIZE)
                 maxId?.let { append("&max_id=").append(it.encodeURLParameter()) }
@@ -246,51 +237,80 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
             val page = getJson(url, account.accessToken).jsonArray
             if (page.isEmpty()) break
             val pagePosts = page.mapNotNull { it.toMastodonPost(account) }
-            collected += pagePosts
-            pageNumber++
-            keepPaging = marker != null && pagePosts.none { isUnreadAfter(it, marker) }
-            maxId = page.lastOrNull()?.jsonObject?.string("id")
-            if (maxId == null) break
+            collected += pagePosts.filter { it.createdAtEpochMillis >= cutoffEpochMillis }
+
+            val oldestPost = page.mapNotNull { it.jsonObject.string("created_at")?.toEpochMillis() }.minOrNull()
+            if (oldestPost != null && oldestPost < cutoffEpochMillis) break
+            val nextMaxId = page.lastOrNull()?.jsonObject?.string("id") ?: break
+            if (nextMaxId == maxId) break
+            maxId = nextMaxId
         }
         return AccountFeed(account, collected)
     }
 
-    private suspend fun fetchBluesky(original: SocialAccount, marker: ReadMarker?): AccountFeed {
-        var account = original
-        var response = blueskyTimeline(account, null)
-        if (response.status.value == 401 && account.refreshToken.isNotBlank()) {
-            val session = postJson(
-                "$BLUESKY_API/com.atproto.server.refreshSession",
-                emptyJsonObject(),
-                account.refreshToken,
-            ).jsonObject
-            account = account.copy(
-                accessToken = session.string("accessJwt") ?: error("Bluesky did not renew the session."),
-                refreshToken = session.string("refreshJwt") ?: account.refreshToken,
-            )
-            response = blueskyTimeline(account, null)
-        }
-
+    private suspend fun fetchBluesky(original: SocialAccount, cutoffEpochMillis: Long): AccountFeed {
+        var page = fetchBlueskyPage(original, null)
+        var account = page.account
         val collected = mutableListOf<TimelinePost>()
         var cursor: String? = null
-        var pageNumber = 0
-        var pageResponse: HttpResponse? = response
-        while (pageNumber < MAX_RESUME_PAGES) {
-            val currentResponse = pageResponse ?: blueskyTimeline(account, cursor)
-            val payload = checkedJson(currentResponse.status.value, currentResponse.bodyAsText()).jsonObject
+        while (true) {
+            val body = page.body ?: page.response.bodyAsText()
+            val payload = checkedJson(page.response.status.value, body).jsonObject
             val feed = payload["feed"]?.jsonArray ?: JsonArray(emptyList())
             if (feed.isEmpty()) break
             val pagePosts = feed.mapNotNull { it.toBlueskyPost(account) }
-            collected += pagePosts
-            pageNumber++
-            cursor = payload.string("cursor")
-            val foundNextUnread = marker != null && pagePosts.any { isUnreadAfter(it, marker) }
-            val reachedMarker = marker == null || foundNextUnread
-            if (reachedMarker || cursor == null) break
-            pageResponse = null
+            collected += pagePosts.filter { it.createdAtEpochMillis >= cutoffEpochMillis }
+
+            val oldestPost = feed.mapNotNull { item ->
+                val post = item.jsonObject["post"]?.jsonObject ?: return@mapNotNull null
+                val record = post["record"]?.jsonObject
+                (record?.string("createdAt") ?: post.string("indexedAt"))?.toEpochMillis()
+            }.minOrNull()
+            if (oldestPost != null && oldestPost < cutoffEpochMillis) break
+            val nextCursor = payload.string("cursor") ?: break
+            if (nextCursor == cursor) break
+            cursor = nextCursor
+            page = fetchBlueskyPage(account, cursor)
+            account = page.account
         }
         return AccountFeed(account, collected)
     }
+
+    private suspend fun fetchBlueskyPage(account: SocialAccount, cursor: String?): BlueskyPageResponse {
+        val response = blueskyTimeline(account, cursor)
+        if (account.refreshToken.isBlank() || response.status.value !in 400..401) {
+            return BlueskyPageResponse(account, response)
+        }
+
+        val status = response.status.value
+        val body = if (status == 400) response.bodyAsText() else null
+        val expired = status == 401 || isExpiredBlueskyToken(status, body.orEmpty())
+        if (!expired) {
+            checkedJson(status, body.orEmpty())
+            return BlueskyPageResponse(account, response)
+        }
+
+        val session = refreshBlueskySession(account.refreshToken)
+        val renewedAccount = account.copy(
+            accessToken = session.string("accessJwt") ?: error("Bluesky did not renew the session."),
+            refreshToken = session.string("refreshJwt") ?: account.refreshToken,
+        )
+        return BlueskyPageResponse(renewedAccount, blueskyTimeline(renewedAccount, cursor))
+    }
+
+    private fun isExpiredBlueskyToken(status: Int, body: String): Boolean {
+        if (status != 400) return false
+        val payload = runCatching { apiJson.parseToJsonElement(body).jsonObject }.getOrNull() ?: return false
+        return listOfNotNull(payload.string("error"), payload.string("message")).any { reason ->
+            reason.contains("expired", ignoreCase = true) && reason.contains("token", ignoreCase = true)
+        }
+    }
+
+    private data class BlueskyPageResponse(
+        val account: SocialAccount,
+        val response: HttpResponse,
+        val body: String? = null,
+    )
 
     private fun collectBlueskyReplies(thread: JsonObject, output: MutableList<TimelineComment>, depth: Int) {
         if (depth >= 8) return
@@ -343,6 +363,13 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
         return checkedJson(response.status.value, response.bodyAsText())
     }
 
+    private suspend fun refreshBlueskySession(refreshToken: String): JsonObject =
+        client.post("$BLUESKY_API/com.atproto.server.refreshSession") {
+            header(HttpHeaders.Authorization, "Bearer $refreshToken")
+        }.let { response ->
+            checkedJson(response.status.value, response.bodyAsText()).jsonObject
+        }
+
     private fun checkedJson(status: Int, body: String): JsonElement {
         if (status !in 200..299) {
             val reason = runCatching { apiJson.parseToJsonElement(body).jsonObject.string("message") }.getOrNull()
@@ -382,19 +409,25 @@ internal fun JsonElement.toMastodonPost(account: SocialAccount): TimelinePost? {
 internal fun JsonElement.toBlueskyPost(account: SocialAccount): TimelinePost? {
     val post = jsonObject["post"]?.jsonObject ?: return null
     val record = post["record"]?.jsonObject ?: return null
-    if (record["reply"] != null && record["reply"] != kotlinx.serialization.json.JsonNull) return null
+    if (record["reply"] != null && record["reply"] != JsonNull) return null
     val id = post.string("uri") ?: return null
     val createdAt = (record.string("createdAt") ?: post.string("indexedAt"))?.toEpochMillis() ?: return null
     val author = post["author"]?.jsonObject?.string("handle") ?: account.handle
-    val embed = post["embed"]?.jsonObject
+    val embed = post["embed"]?.jsonObject ?: record["embed"]?.jsonObject
     val imageItems = embed?.get("images")?.jsonArray
         ?: embed?.get("media")?.jsonObject?.get("images")?.jsonArray
     val images = imageItems.orEmpty().mapNotNull { image ->
         val fields = image.jsonObject
-        val url = fields.string("fullsize")?.takeIf { it.startsWith("https://", ignoreCase = true) }
+        val url = (fields.string("fullsize") ?: fields.string("url"))
+            ?.takeIf { it.startsWith("https://", ignoreCase = true) }
             ?: return@mapNotNull null
         TimelineImage(url, fields.string("alt").orEmpty())
     }
+    val external = embed?.get("external")?.jsonObject
+    val externalImage = external?.string("thumb")
+        ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+        ?.let { TimelineImage(it, external.string("description").orEmpty()) }
+    val allImages = images.ifEmpty { listOfNotNull(externalImage) }
     return TimelinePost(
         id = id,
         accountId = account.id,
@@ -404,13 +437,9 @@ internal fun JsonElement.toBlueskyPost(account: SocialAccount): TimelinePost? {
         text = record.string("text").orEmpty(),
         createdAtEpochMillis = createdAt,
         canonicalId = "atproto:$id",
-        images = images,
+        images = allImages,
     )
 }
-
-private fun isUnreadAfter(post: TimelinePost, marker: ReadMarker): Boolean =
-    post.createdAtEpochMillis < marker.createdAtEpochMillis ||
-        (post.createdAtEpochMillis == marker.createdAtEpochMillis && post.id > marker.postId)
 
 private fun emptyJsonObject() = JsonObject(emptyMap())
 
@@ -431,7 +460,20 @@ private fun normalizeInstance(input: String): String {
 
 private fun String.toEpochMillis(): Long? = runCatching { Instant.parse(this).toEpochMilliseconds() }.getOrNull()
 
-private fun String.htmlToText(): String = replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+private val HtmlAnchorPattern = Regex(
+    """<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>""",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+)
+
+private fun String.htmlToText(): String = HtmlAnchorPattern.replace(this) { match ->
+    val url = match.groupValues[1].replace("&amp;", "&")
+    val label = match.groupValues[2].replace(Regex("<[^>]*>"), "").trim()
+    when {
+        label.isBlank() -> url
+        label.contains(url, ignoreCase = true) -> label
+        else -> "$label $url"
+    }
+}.replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
     .replace(Regex("</p\\s*>", RegexOption.IGNORE_CASE), "\n\n")
     .replace(Regex("<[^>]*>"), "")
     .replace("&amp;", "&")

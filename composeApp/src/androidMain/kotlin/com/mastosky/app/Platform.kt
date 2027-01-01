@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.Composable
 import androidx.activity.compose.setContent
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -83,4 +85,9 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         intent.dataString?.takeIf { Uri.parse(it).scheme == "mastosky" }?.let(::updateOAuthCallback)
     }
+}
+
+@Composable
+actual fun PlatformBackHandler(enabled: Boolean, onBack: () -> Unit) {
+    BackHandler(enabled = enabled, onBack = onBack)
 }

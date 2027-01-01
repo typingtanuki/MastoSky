@@ -1,7 +1,12 @@
 package com.mastosky.app
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,16 +17,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,19 +40,29 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.datetime.Instant
@@ -73,7 +87,19 @@ private val DarkPalette = darkColorScheme(
     onSurfaceVariant = Color(0xFFB6C7C0),
 )
 
-private enum class AppScreen { TIMELINE, SETTINGS }
+private enum class AppScreen { TIMELINE, SETTINGS, DETAIL }
+
+private val AccountColorPalette = listOf(
+    Color(0xFFB6445A),
+    Color(0xFF2978B8),
+    Color(0xFF3B8655),
+    Color(0xFFB46C12),
+    Color(0xFF7956A8),
+    Color(0xFF197F82),
+    Color(0xFFB24D91),
+    Color(0xFF5E68B4),
+)
+private val PostUrlPattern = Regex("""https?://[^\s<>"']+|www\.[^\s<>"']+""", RegexOption.IGNORE_CASE)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,8 +114,26 @@ fun App() {
     var selectedPost by remember { mutableStateOf<TimelinePost?>(null) }
     val timeline = state.timeline
     val listState = rememberLazyListState()
+    val settledPostImages = remember { mutableStateMapOf<String, Boolean>() }
+    val firstUnreadIndex = timeline.resumeIndex()
+    val showUnreadJump by remember(listState, firstUnreadIndex, screen) {
+        derivedStateOf {
+            screen == AppScreen.TIMELINE &&
+                firstUnreadIndex != null &&
+                listState.layoutInfo.visibleItemsInfo.none { it.index == firstUnreadIndex }
+        }
+    }
     val colorScheme = if (isSystemInDarkTheme()) DarkPalette else LightPalette
-    val markedVisibleKeys = remember { mutableSetOf<String>() }
+    val accountColors = remember(state.accounts) {
+        state.accounts.mapIndexed { index, account ->
+            account.id to AccountColorPalette[index % AccountColorPalette.size]
+        }.toMap()
+    }
+    val closeDetail = {
+        selectedPost = null
+        screen = AppScreen.TIMELINE
+    }
+    PlatformBackHandler(enabled = screen == AppScreen.DETAIL, onBack = closeDetail)
     var positionedAtResume by remember { mutableStateOf(false) }
 
     LaunchedEffect(controller) { controller.refresh() }
@@ -102,25 +146,43 @@ fun App() {
     LaunchedEffect(listState, state.posts, screen) {
         if (screen != AppScreen.TIMELINE) return@LaunchedEffect
         if (state.posts.isNotEmpty() && !positionedAtResume) {
-            timeline.resumeIndex()?.let { listState.scrollToItem(it) }
+            firstUnreadIndex?.let { listState.scrollToItem(it) }
             positionedAtResume = true
         }
         if (state.posts.isEmpty()) return@LaunchedEffect
         val currentPosts = timeline.posts.associateBy(::postKey)
-        snapshotFlow { listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String } }
-            .collect { visibleKeys ->
-                visibleKeys.mapNotNull(currentPosts::get).forEach { post ->
-                    val newSources = post.sources.filter { source ->
-                        markedVisibleKeys.add("${source.accountId}:${source.postId}")
-                    }
-                    if (newSources.isNotEmpty()) controller.markRead(post, newSources)
-                }
+        val pendingReadKeys = mutableSetOf<String>()
+        var previousVisibleKeys = emptySet<String>()
+        snapshotFlow {
+            Triple(
+                listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet(),
+                listState.isScrollInProgress,
+                settledPostImages.keys.toSet(),
+            )
+        }.collect { (visibleKeys, isScrolling, loadedImageKeys) ->
+            if (isScrolling) pendingReadKeys += previousVisibleKeys - visibleKeys
+            val readyToMark = pendingReadKeys.filter { key ->
+                key !in visibleKeys && currentPosts[key]?.let { post ->
+                    post.images.isEmpty() || postImageReadinessKey(post) in loadedImageKeys
+                } == true
             }
+            readyToMark.mapNotNull(currentPosts::get).forEach { post ->
+                controller.markRead(post)
+                settledPostImages.remove(postImageReadinessKey(post))
+            }
+            pendingReadKeys.removeAll(readyToMark.toSet())
+            previousVisibleKeys = visibleKeys
+        }
     }
 
     MaterialTheme(colorScheme = colorScheme) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
+            if (screen == AppScreen.DETAIL) {
+                selectedPost?.let { post ->
+                    PostThreadScreen(post, controller, closeDetail)
+                }
+            } else {
+                Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Row {
                         if (screen == AppScreen.SETTINGS) {
@@ -149,41 +211,51 @@ fun App() {
                 }
                 Spacer(Modifier.height(8.dp))
                 when (screen) {
-                    AppScreen.TIMELINE -> PullToRefreshBox(
-                        isRefreshing = state.loading,
-                        onRefresh = { scope.launch { controller.refresh() } },
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                    ) {
-                        LazyColumn(
-                            state = listState,
+                    AppScreen.TIMELINE -> Box(Modifier.fillMaxWidth().weight(1f)) {
+                        PullToRefreshBox(
+                            isRefreshing = state.loading,
+                            onRefresh = { scope.launch { controller.refresh() } },
                             modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (timeline.posts.isEmpty()) {
-                                item("empty") {
-                                    Text(
-                                        if (state.loading) "Syncing accounts…" else "Add an account in Settings to load your timeline.",
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(vertical = 16.dp),
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (timeline.posts.isEmpty()) {
+                                    item("empty") {
+                                        Text(
+                                            when {
+                                                state.loading -> "Syncing accounts…"
+                                                state.accounts.isEmpty() -> "Add an account in Settings to load your timeline."
+                                                else -> "Inbox 0 · no unread posts from the last 45 days."
+                                            },
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(vertical = 16.dp),
+                                        )
+                                    }
+                                }
+                                items(timeline.posts, key = { post -> postKey(post) }) { post ->
+                                    PostCard(
+                                        post = post,
+                                        accountColor = accountColors[post.accountId] ?: MaterialTheme.colorScheme.primary,
+                                        onImagesSettled = { settledPostImages[postImageReadinessKey(post)] = true },
+                                        onClick = {
+                                            selectedPost = post
+                                            screen = AppScreen.DETAIL
+                                        },
                                     )
                                 }
                             }
-                            itemsIndexed(timeline.posts, key = { _, post -> postKey(post) }) { index, post ->
-                                Column {
-                                    if (index == timeline.resumeIndex()) {
-                                        Text(
-                                            "CONTINUE READING · OLDEST UNREAD",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(bottom = 6.dp),
-                                        )
-                                    }
-                                    PostCard(
-                                        post = post,
-                                        isRead = post.sources.all { state.markers[it.accountId] == ReadMarker(it.postId, it.createdAtEpochMillis) },
-                                        onClick = { selectedPost = post },
-                                    )
-                                }
+                        }
+                        if (showUnreadJump) {
+                            Button(
+                                onClick = {
+                                    firstUnreadIndex?.let { index -> scope.launch { listState.animateScrollToItem(index) } }
+                                },
+                                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
+                            ) {
+                                Text("Jump to first unread")
                             }
                         }
                     }
@@ -198,6 +270,7 @@ fun App() {
                                 items(state.accounts, key = { it.id }) { account ->
                                     AccountSettingsCard(
                                         account = account,
+                                        accountColor = accountColors[account.id] ?: MaterialTheme.colorScheme.primary,
                                         enabled = !state.loading,
                                         onRenew = { scope.launch { controller.renewAccount(account) } },
                                         onRemove = { accountToRemove = account },
@@ -206,7 +279,9 @@ fun App() {
                             }
                         }
                     }
+                    AppScreen.DETAIL -> Unit
                 }
+            }
             }
         }
     }
@@ -244,20 +319,27 @@ fun App() {
             dismissButton = { TextButton(enabled = !state.loading, onClick = { accountToRemove = null }) { Text("Cancel") } },
         )
     }
-    selectedPost?.let { post ->
-        PostThreadDialog(post, controller) { selectedPost = null }
-    }
+
 }
 
 @Composable
 private fun AccountSettingsCard(
     account: SocialAccount,
+    accountColor: Color,
     enabled: Boolean,
     onRenew: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(14.dp)) {
+    Card(
+        Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .drawWithContent {
+                drawContent()
+                drawRect(accountColor, topLeft = Offset.Zero, size = Size(5.dp.toPx(), size.height))
+            },
+    ) {
+        Column(Modifier.padding(start = 14.dp, top = 14.dp, end = 14.dp, bottom = 14.dp)) {
             Text(if (account.service == SocialService.MASTODON) "Mastodon" else "Bluesky", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.height(3.dp))
             Text(account.handle, style = MaterialTheme.typography.titleMedium)
@@ -330,38 +412,100 @@ private fun AddAccountDialog(
 }
 
 @Composable
-private fun PostCard(post: TimelinePost, isRead: Boolean, onClick: () -> Unit) {
-    Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+private fun PostCard(
+    post: TimelinePost,
+    accountColor: Color,
+    onImagesSettled: () -> Unit,
+    onClick: () -> Unit,
+) {
+    Card(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .drawWithContent {
+                drawContent()
+                drawRect(accountColor, topLeft = Offset.Zero, size = Size(5.dp.toPx(), size.height))
+            },
+    ) {
         Column(Modifier.padding(14.dp)) {
-            Text(post.accountName, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.height(4.dp))
             Text(post.author, style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(4.dp))
-            Text(post.text, style = MaterialTheme.typography.bodyLarge)
-            post.images.forEach { image ->
-                Spacer(Modifier.height(8.dp))
-                AsyncImage(
-                    model = image.url,
-                    contentDescription = image.altText.ifBlank { "Image in post by ${post.author}" },
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxWidth().height(240.dp),
-                )
-            }
+            PostText(post.text)
+            PostImages(post, showAltText = false, onImagesSettled = onImagesSettled)
             Spacer(Modifier.height(6.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                    runCatching { Instant.fromEpochMilliseconds(post.createdAtEpochMillis).toString() }.getOrDefault(""),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(if (isRead) "Read" else "Unread", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-            }
+            Text(
+                runCatching { Instant.fromEpochMilliseconds(post.createdAtEpochMillis).toString() }.getOrDefault(""),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
 
 @Composable
-private fun PostThreadDialog(post: TimelinePost, controller: FeedController, onDismiss: () -> Unit) {
+private fun PostImages(
+    post: TimelinePost,
+    showAltText: Boolean,
+    onImagesSettled: () -> Unit = {},
+) {
+    val settledIndices = remember(post.images) { mutableSetOf<Int>() }
+    post.images.forEachIndexed { index, image ->
+        Spacer(Modifier.height(8.dp))
+        AsyncImage(
+            model = image.url,
+            contentDescription = image.altText.ifBlank { "Image in post by ${post.author}" },
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = if (showAltText) 420.dp else 280.dp),
+            onState = { state ->
+                if (state is AsyncImagePainter.State.Success || state is AsyncImagePainter.State.Error) {
+                    if (settledIndices.add(index) && settledIndices.size == post.images.size) onImagesSettled()
+                }
+            },
+        )
+        if (showAltText && image.altText.isNotBlank()) {
+            Text(
+                image.altText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PostText(text: String) {
+    val linkColor = MaterialTheme.colorScheme.primary
+    val annotated = remember(text, linkColor) {
+        buildAnnotatedString {
+            var cursor = 0
+            PostUrlPattern.findAll(text).forEach { match ->
+                val punctuation = match.value.takeLastWhile { it in ".,!?;:)]}" }
+                val url = match.value.dropLast(punctuation.length)
+                append(text.substring(cursor, match.range.first))
+                if (url.isNotEmpty()) {
+                    val target = if (url.startsWith("www.", ignoreCase = true)) "https://$url" else url
+                    withLink(
+                        LinkAnnotation.Url(
+                            target,
+                            TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)),
+                        ),
+                    ) {
+                        append(url)
+                    }
+                }
+                append(punctuation)
+                cursor = match.range.last + 1
+            }
+            append(text.substring(cursor))
+        }
+    }
+    Text(text = annotated, style = MaterialTheme.typography.bodyLarge)
+}
+
+@Composable
+private fun PostThreadScreen(post: TimelinePost, controller: FeedController, onBack: () -> Unit) {
     var comments by remember(post.accountId, post.id) { mutableStateOf<List<TimelineComment>>(emptyList()) }
     var loading by remember(post.accountId, post.id) { mutableStateOf(true) }
     var error by remember(post.accountId, post.id) { mutableStateOf<String?>(null) }
@@ -375,47 +519,81 @@ private fun PostThreadDialog(post: TimelinePost, controller: FeedController, onD
             loading = false
         }
     }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Comments · ${post.author}") },
-        text = {
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(post.text, style = MaterialTheme.typography.bodyLarge)
-                post.images.forEach { image ->
-                    AsyncImage(
-                        model = image.url,
-                        contentDescription = image.altText.ifBlank { "Image in post by ${post.author}" },
-                        contentScale = ContentScale.FillWidth,
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to timeline")
+            }
+            Text("Post details", style = MaterialTheme.typography.titleLarge)
+        }
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item(key = "post") {
+                Column {
+                    Text(post.author, style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    PostText(post.text)
+                    PostImages(post, showAltText = true)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        runCatching { Instant.fromEpochMilliseconds(post.createdAtEpochMillis).toString() }.getOrDefault(""),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                when {
-                    loading -> Text("Loading comments…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    error != null -> Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
-                    comments.isEmpty() -> Text("No comments yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    else -> comments.forEach { comment ->
-                        Card(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(10.dp)) {
-                                Text(comment.author, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.height(3.dp))
-                                Text(comment.text)
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    runCatching { Instant.fromEpochMilliseconds(comment.createdAtEpochMillis).toString() }.getOrDefault(""),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+            }
+            item(key = "comments-header") {
+                Text("Comments", style = MaterialTheme.typography.titleMedium)
+            }
+            when {
+                loading -> item(key = "comments-loading") {
+                    Text("Loading comments…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                error != null -> item(key = "comments-error") {
+                    Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
+                }
+                comments.isEmpty() -> item(key = "comments-empty") {
+                    Text("No comments yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                else -> items(comments, key = { it.id }) { comment ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (comment.author == post.author) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                        ),
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(comment.author, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.height(4.dp))
+                            PostText(comment.text)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                runCatching { Instant.fromEpochMilliseconds(comment.createdAtEpochMillis).toString() }.getOrDefault(""),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
+        }
+    }
 }
 
 private fun postKey(post: TimelinePost): String = "${post.accountId}:${post.id}"
+
+private fun postImageReadinessKey(post: TimelinePost): String =
+    "${postKey(post)}\u0000${post.images.joinToString("\u0000") { it.url }}"
+
+@Composable
+expect fun PlatformBackHandler(enabled: Boolean, onBack: () -> Unit)

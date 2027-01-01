@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.datetime.Clock
 
 @Serializable
 data class SocialAccount(
@@ -48,16 +49,30 @@ fun savePendingMastodonOAuth(pending: PendingMastodonOAuth?) {
     platformWriteSecureValue(PENDING_OAUTH_KEY, serialized)
 }
 
-fun loadReadMarkers(): Map<String, ReadMarker> = platformReadSecureValue(MARKERS_KEY)
-    ?.let { runCatching { storageJson.decodeFromString<Map<String, ReadMarker>>(it) }.getOrNull() }
-    .orEmpty()
+fun loadReadPosts(): Set<ReadPost> {
+    val now = Clock.System.now().toEpochMilliseconds()
+    val stored = platformReadSecureValue(READ_POSTS_KEY)
+    val decoded = stored?.let {
+        runCatching { storageJson.decodeFromString<Set<ReadPost>>(it) }.getOrNull()
+    }
+    val readPosts = decoded ?: platformReadSecureValue(LEGACY_MARKERS_KEY)
+        ?.let { raw -> runCatching { storageJson.decodeFromString<Map<String, ReadMarker>>(raw) }.getOrNull() }
+        .orEmpty()
+        .map { (accountId, marker) -> ReadPost(accountId, marker.postId, marker.createdAtEpochMillis) }
+        .toSet()
 
-fun saveReadMarkers(markers: Map<String, ReadMarker>) {
-    platformWriteSecureValue(MARKERS_KEY, storageJson.encodeToString(markers))
+    val recentReadPosts = readPosts.filter { it.createdAtEpochMillis >= now - READ_RETENTION_MILLIS }.toSet()
+    if (decoded == null || recentReadPosts != decoded) saveReadPosts(recentReadPosts)
+    return recentReadPosts
+}
+
+fun saveReadPosts(readPosts: Set<ReadPost>) {
+    platformWriteSecureValue(READ_POSTS_KEY, storageJson.encodeToString(readPosts))
 }
 
 private const val ACCOUNTS_KEY = "accounts-v1"
-private const val MARKERS_KEY = "read-markers-v1"
+private const val LEGACY_MARKERS_KEY = "read-markers-v1"
+private const val READ_POSTS_KEY = "read-posts-v2"
 private const val PENDING_OAUTH_KEY = "pending-mastodon-oauth-v1"
 
 expect fun platformReadSecureValue(key: String): String?

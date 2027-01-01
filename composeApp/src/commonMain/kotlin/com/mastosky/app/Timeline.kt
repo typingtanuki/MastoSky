@@ -1,5 +1,7 @@
 package com.mastosky.app
 
+import kotlinx.datetime.Clock
+
 data class PostSource(
     val accountId: String,
     val postId: String,
@@ -30,35 +32,53 @@ data class TimelinePost(
 )
 
 @kotlinx.serialization.Serializable
+data class ReadPost(
+    val accountId: String,
+    val postId: String,
+    val createdAtEpochMillis: Long,
+)
+
+@kotlinx.serialization.Serializable
 data class ReadMarker(val postId: String, val createdAtEpochMillis: Long)
 
-/** Per-account checkpoints prevent provider IDs from colliding across accounts. */
-class TimelineState(
-    posts: List<TimelinePost>,
-    markers: Map<String, ReadMarker>,
-) {
-    val posts: List<TimelinePost> = mergeDuplicatePosts(posts).sortedWith(
-        compareByDescending<TimelinePost> { it.createdAtEpochMillis }
-            .thenBy { it.accountId }
-            .thenBy { it.id },
-    )
-    val markers: Map<String, ReadMarker> = markers.toMap()
+const val READ_RETENTION_MILLIS = 45L * 24 * 60 * 60 * 1000
 
-    /** First item older than a saved checkpoint for any source account. */
-    fun resumeIndex(): Int? = posts.indexOfFirst { post ->
-        post.sources.any { source ->
-            val marker = markers[source.accountId] ?: return@any false
-            source.createdAtEpochMillis < marker.createdAtEpochMillis ||
-                (source.createdAtEpochMillis == marker.createdAtEpochMillis && source.postId > marker.postId)
+private data class ReadPostKey(val accountId: String, val postId: String)
+
+private fun ReadPost.key() = ReadPostKey(accountId, postId)
+private fun PostSource.key() = ReadPostKey(accountId, postId)
+
+/** The timeline contains only recent posts with at least one unread account source. */
+class TimelineState(
+    private val sourcePosts: List<TimelinePost>,
+    readPosts: Set<ReadPost>,
+    private val nowEpochMillis: Long = Clock.System.now().toEpochMilliseconds(),
+) {
+    private val cutoffEpochMillis = nowEpochMillis - READ_RETENTION_MILLIS
+    val readPosts: Set<ReadPost> = readPosts.filter { it.createdAtEpochMillis >= cutoffEpochMillis }.toSet()
+    private val readKeys = this.readPosts.mapTo(HashSet()) { it.key() }
+
+    val posts: List<TimelinePost> = mergeDuplicatePosts(sourcePosts)
+        .sortedWith(
+            compareByDescending<TimelinePost> { it.createdAtEpochMillis }
+                .thenBy { it.accountId }
+                .thenBy { it.id },
+        )
+        .filter { post ->
+            post.createdAtEpochMillis >= cutoffEpochMillis && post.sources.any { it.key() !in readKeys }
         }
-    }.takeIf { it >= 0 }
+
+    /** The oldest remaining unread post is the resume position. */
+    fun resumeIndex(): Int? = posts.lastIndex.takeIf { it >= 0 }
 
     fun markRead(post: TimelinePost, sources: List<PostSource> = post.sources): TimelineState {
-        val next = markers.toMutableMap()
-        sources.forEach { source ->
-            next[source.accountId] = ReadMarker(source.postId, source.createdAtEpochMillis)
+        val next = readPosts.associateBy { it.key() }.toMutableMap()
+        sources.filter { it.createdAtEpochMillis >= cutoffEpochMillis }.forEach { source ->
+            val readPost = ReadPost(source.accountId, source.postId, source.createdAtEpochMillis)
+            next[readPost.key()] = readPost
         }
-        return if (next == markers) this else TimelineState(posts, next)
+        val updated = next.values.toSet()
+        return if (updated == readPosts) this else TimelineState(sourcePosts, updated, nowEpochMillis)
     }
 }
 

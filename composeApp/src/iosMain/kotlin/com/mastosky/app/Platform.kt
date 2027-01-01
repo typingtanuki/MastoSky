@@ -1,5 +1,6 @@
 package com.mastosky.app
 
+import androidx.compose.runtime.Composable
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.darwin.Darwin
 import io.ktor.client.plugins.HttpTimeout
@@ -111,3 +112,7 @@ private fun keychainQuery(key: String) = NSMutableDictionary().apply {
     setObject(KEYCHAIN_SERVICE, forKey = kSecAttrService)
     setObject(key, forKey = kSecAttrAccount)
 }
+
+@Suppress("UNUSED_PARAMETER")
+@Composable
+actual fun PlatformBackHandler(enabled: Boolean, onBack: () -> Unit) = Unit
