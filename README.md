@@ -2,6 +2,8 @@
 
 Social media with a finish line.
 
+<img src="assets/mastosky-logo.png" alt="MastoSky logo of blue and violet streams converging" width="180">
+
 MastoSky is a read-only client for Mastodon and Bluesky. It brings posts from the providers' home and following timelines into one oldest-first inbox, so you can catch up and stop. It does not provide a separate discovery feed or controls to publish, reply, like, or repost.
 
 ## Features
