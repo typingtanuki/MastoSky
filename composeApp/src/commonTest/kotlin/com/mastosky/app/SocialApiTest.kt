@@ -135,7 +135,7 @@ class SocialApiTest {
             }
         })
         try {
-            val feed = SocialApi(client).fetchFeed(blueskyAccount(), 0L)
+            val feed = SocialApi(client).fetchFeed(blueskyAccount(), 0L, pageLimit = 2)
 
             assertEquals("new-access", feed.account.accessToken)
             assertEquals(3, timelineCalls)
@@ -145,6 +145,30 @@ class SocialApiTest {
         }
     }
 
+
+
+    @Test
+    fun initialBlueskyFetchReturnsTheCursorForOnDemandOlderPages() = runTest {
+        var timelineCalls = 0
+        val post = """{"post":{"uri":"at://did:plc:test/app.bsky.feed.post/first","indexedAt":"2025-02-02T00:00:00Z","record":{"text":"first","createdAt":"2025-02-02T00:00:00Z"}}}"""
+        val client = HttpClient(MockEngine {
+            timelineCalls += 1
+            respond(
+                content = ByteReadChannel("""{"feed":[$post],"cursor":"next-page"}"""),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "application/json"),
+            )
+        })
+        try {
+            val cutoff = kotlinx.datetime.Instant.parse("2025-01-15T00:00:00Z").toEpochMilliseconds()
+            val feed = SocialApi(client).fetchFeed(blueskyAccount(), cutoff)
+
+            assertEquals("next-page", feed.nextCursor)
+            assertEquals(1, timelineCalls)
+        } finally {
+            client.close()
+        }
+    }
 
     @Test
     fun blueskyFeedStopsAtTheFortyFiveDayCutoff() = runTest {

@@ -15,7 +15,7 @@ class TimelineTest {
     }
 
     @Test
-    fun mergesAccountsNewestFirstAndResumesAtOldestUnreadPost() {
+    fun mergesAccountsOldestFirstAndResumesAtOldestUnreadPost() {
         val posts = listOf(
             post("a-new", "a", 300),
             post("b-new", "b", 250),
@@ -30,8 +30,8 @@ class TimelineTest {
         )
         val state = TimelineState(posts, readPosts, nowEpochMillis = 10_000)
 
-        assertEquals(listOf("b-read", "a-old"), state.posts.map { it.id })
-        assertEquals(1, state.resumeIndex())
+        assertEquals(listOf("a-old", "b-read"), state.posts.map { it.id })
+        assertEquals(0, state.resumeIndex())
     }
 
     @Test
@@ -119,7 +119,7 @@ class TimelineTest {
         val older = post("older", "a", 100)
         val state = TimelineState(listOf(newer, older), emptySet(), nowEpochMillis = 10_000)
 
-        assertEquals(1, state.resumeIndex())
+        assertEquals(0, state.resumeIndex())
         val next = state.markRead(older)
 
         assertEquals(listOf("newer"), next.posts.map { it.id })

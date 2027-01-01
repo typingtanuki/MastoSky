@@ -36,7 +36,11 @@ private const val PAGE_SIZE = 40
 
 expect fun createSocialHttpClient(): HttpClient
 
-data class AccountFeed(val account: SocialAccount, val posts: List<TimelinePost>)
+data class AccountFeed(
+    val account: SocialAccount,
+    val posts: List<TimelinePost>,
+    val nextCursor: String? = null,
+)
 data class MastodonOAuthStart(val authorizationUrl: String, val pending: PendingMastodonOAuth)
 
 expect fun createOAuthState(): String
@@ -195,9 +199,17 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
         }
     }
 
-    suspend fun fetchFeed(account: SocialAccount, cutoffEpochMillis: Long): AccountFeed = when (account.service) {
-        SocialService.MASTODON -> fetchMastodon(account, cutoffEpochMillis)
-        SocialService.BLUESKY -> fetchBluesky(account, cutoffEpochMillis)
+    suspend fun fetchFeed(
+        account: SocialAccount,
+        cutoffEpochMillis: Long,
+        cursor: String? = null,
+        pageLimit: Int = 1,
+    ): AccountFeed {
+        require(pageLimit > 0) { "Page limit must be positive." }
+        return when (account.service) {
+            SocialService.MASTODON -> fetchMastodon(account, cutoffEpochMillis, cursor, pageLimit)
+            SocialService.BLUESKY -> fetchBluesky(account, cutoffEpochMillis, cursor, pageLimit)
+        }
     }
     suspend fun fetchComments(account: SocialAccount, postId: String): List<TimelineComment> =
         when (account.service) {
@@ -226,10 +238,17 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
         }
 
 
-    private suspend fun fetchMastodon(account: SocialAccount, cutoffEpochMillis: Long): AccountFeed {
+    private suspend fun fetchMastodon(
+        account: SocialAccount,
+        cutoffEpochMillis: Long,
+        cursor: String?,
+        pageLimit: Int,
+    ): AccountFeed {
         val collected = mutableListOf<TimelinePost>()
-        var maxId: String? = null
-        while (true) {
+        var maxId = cursor
+        var nextCursor: String? = null
+        var pageCount = 0
+        while (pageCount < pageLimit) {
             val url = buildString {
                 append(account.baseUrl).append("/api/v1/timelines/home?limit=").append(PAGE_SIZE)
                 maxId?.let { append("&max_id=").append(it.encodeURLParameter()) }
@@ -238,42 +257,71 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
             if (page.isEmpty()) break
             val pagePosts = page.mapNotNull { it.toMastodonPost(account) }
             collected += pagePosts.filter { it.createdAtEpochMillis >= cutoffEpochMillis }
+            pageCount++
 
             val oldestPost = page.mapNotNull { it.jsonObject.string("created_at")?.toEpochMillis() }.minOrNull()
-            if (oldestPost != null && oldestPost < cutoffEpochMillis) break
-            val nextMaxId = page.lastOrNull()?.jsonObject?.string("id") ?: break
-            if (nextMaxId == maxId) break
+            if (oldestPost != null && oldestPost < cutoffEpochMillis) {
+                nextCursor = null
+                break
+            }
+            val nextMaxId = page.lastOrNull()?.jsonObject?.string("id")
+            if (nextMaxId == null || nextMaxId == maxId || page.size < PAGE_SIZE) {
+                nextCursor = null
+                break
+            }
             maxId = nextMaxId
+            nextCursor = maxId
         }
-        return AccountFeed(account, collected)
+        return AccountFeed(account, collected, nextCursor)
     }
 
-    private suspend fun fetchBluesky(original: SocialAccount, cutoffEpochMillis: Long): AccountFeed {
-        var page = fetchBlueskyPage(original, null)
-        var account = page.account
+    private suspend fun fetchBluesky(
+        original: SocialAccount,
+        cutoffEpochMillis: Long,
+        cursor: String?,
+        pageLimit: Int,
+    ): AccountFeed {
+        var account = original
+        var currentCursor = cursor
+        var page = fetchBlueskyPage(account, currentCursor)
+        account = page.account
         val collected = mutableListOf<TimelinePost>()
-        var cursor: String? = null
-        while (true) {
+        var nextCursor: String? = null
+        var pageCount = 0
+        while (pageCount < pageLimit) {
             val body = page.body ?: page.response.bodyAsText()
             val payload = checkedJson(page.response.status.value, body).jsonObject
             val feed = payload["feed"]?.jsonArray ?: JsonArray(emptyList())
-            if (feed.isEmpty()) break
+            if (feed.isEmpty()) {
+                nextCursor = null
+                break
+            }
             val pagePosts = feed.mapNotNull { it.toBlueskyPost(account) }
             collected += pagePosts.filter { it.createdAtEpochMillis >= cutoffEpochMillis }
+            pageCount++
 
             val oldestPost = feed.mapNotNull { item ->
                 val post = item.jsonObject["post"]?.jsonObject ?: return@mapNotNull null
                 val record = post["record"]?.jsonObject
                 (record?.string("createdAt") ?: post.string("indexedAt"))?.toEpochMillis()
             }.minOrNull()
-            if (oldestPost != null && oldestPost < cutoffEpochMillis) break
-            val nextCursor = payload.string("cursor") ?: break
-            if (nextCursor == cursor) break
-            cursor = nextCursor
-            page = fetchBlueskyPage(account, cursor)
-            account = page.account
+            if (oldestPost != null && oldestPost < cutoffEpochMillis) {
+                nextCursor = null
+                break
+            }
+            val responseCursor = payload.string("cursor")
+            if (responseCursor == null || responseCursor == currentCursor) {
+                nextCursor = null
+                break
+            }
+            nextCursor = responseCursor
+            if (pageCount < pageLimit) {
+                currentCursor = responseCursor
+                page = fetchBlueskyPage(account, currentCursor)
+                account = page.account
+            }
         }
-        return AccountFeed(account, collected)
+        return AccountFeed(account, collected, nextCursor)
     }
 
     private suspend fun fetchBlueskyPage(account: SocialAccount, cursor: String?): BlueskyPageResponse {

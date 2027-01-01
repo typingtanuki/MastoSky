@@ -60,7 +60,7 @@ class TimelineState(
 
     val posts: List<TimelinePost> = mergeDuplicatePosts(sourcePosts)
         .sortedWith(
-            compareByDescending<TimelinePost> { it.createdAtEpochMillis }
+            compareBy<TimelinePost> { it.createdAtEpochMillis }
                 .thenBy { it.accountId }
                 .thenBy { it.id },
         )
@@ -69,7 +69,7 @@ class TimelineState(
         }
 
     /** The oldest remaining unread post is the resume position. */
-    fun resumeIndex(): Int? = posts.lastIndex.takeIf { it >= 0 }
+    fun resumeIndex(): Int? = 0.takeIf { posts.isNotEmpty() }
 
     fun markRead(post: TimelinePost, sources: List<PostSource> = post.sources): TimelineState {
         val next = readPosts.associateBy { it.key() }.toMutableMap()

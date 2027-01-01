@@ -10,13 +10,19 @@ data class FeedUiState(
     val accounts: List<SocialAccount> = loadAccounts(),
     val posts: List<TimelinePost> = emptyList(),
     val readPosts: Set<ReadPost> = loadReadPosts(),
+    val olderCursors: Map<String, String> = emptyMap(),
+    val historyComplete: Set<String> = emptySet(),
     val loading: Boolean = false,
+    val loadingOlder: Boolean = false,
     val error: String? = null,
 ) {
     val timeline: TimelineState get() = TimelineState(posts, readPosts)
 }
 
 class FeedController(private val api: SocialApi = SocialApi()) {
+    private companion object {
+        const val OLDER_PAGE_BATCH_SIZE = 3
+    }
     private val _state = MutableStateFlow(FeedUiState())
     val state: StateFlow<FeedUiState> = _state.asStateFlow()
 
@@ -27,16 +33,21 @@ class FeedController(private val api: SocialApi = SocialApi()) {
         val current = _state.value
         val recentReads = current.readPosts.filter { it.createdAtEpochMillis >= cutoff }.toSet()
         if (recentReads != current.readPosts) saveReadPosts(recentReads)
-        _state.value = current.copy(loading = true, error = null, readPosts = recentReads)
+        _state.value = current.copy(loading = true, loadingOlder = false, error = null, readPosts = recentReads)
         val refreshed = _state.value
         val loaded = mutableListOf<TimelinePost>()
         val refreshedAccounts = mutableListOf<SocialAccount>()
+        val olderCursors = refreshed.olderCursors.toMutableMap()
+        val historyComplete = refreshed.historyComplete.toMutableSet()
         val errors = mutableListOf<String>()
         for (account in refreshed.accounts) {
             try {
                 val feed = api.fetchFeed(account, cutoff)
                 refreshedAccounts += feed.account
                 loaded += feed.posts
+                if (account.id !in olderCursors && account.id !in historyComplete) {
+                    feed.nextCursor?.let { olderCursors[account.id] = it } ?: historyComplete.add(account.id)
+                }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 refreshedAccounts += account
@@ -47,8 +58,61 @@ class FeedController(private val api: SocialApi = SocialApi()) {
         saveAccounts(refreshedAccounts)
         _state.value = _state.value.copy(
             accounts = refreshedAccounts,
-            posts = loaded.distinctBy { "${it.accountId}:${it.id}" },
+            posts = (loaded + refreshed.posts.filter { it.createdAtEpochMillis >= cutoff })
+                .distinctBy { "${it.accountId}:${it.id}" },
+            olderCursors = olderCursors,
+            historyComplete = historyComplete,
             loading = false,
+            error = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+        )
+    }
+
+    suspend fun loadOlder() {
+        val current = _state.value
+        if (current.loading || current.olderCursors.isEmpty()) return
+        val cutoff = Clock.System.now().toEpochMilliseconds() - READ_RETENTION_MILLIS
+        _state.value = current.copy(loading = true, loadingOlder = true, error = null)
+        val refreshed = _state.value
+        val accounts = refreshed.accounts.toMutableList()
+        val olderCursors = refreshed.olderCursors.toMutableMap()
+        val historyComplete = refreshed.historyComplete.toMutableSet()
+        val loaded = mutableListOf<TimelinePost>()
+        val errors = mutableListOf<String>()
+
+        for ((accountId, cursor) in refreshed.olderCursors) {
+            val accountIndex = accounts.indexOfFirst { it.id == accountId }
+            val account = accounts.getOrNull(accountIndex)
+            if (account == null) {
+                olderCursors.remove(accountId)
+                historyComplete += accountId
+                continue
+            }
+            try {
+                val feed = api.fetchFeed(account, cutoff, cursor, pageLimit = OLDER_PAGE_BATCH_SIZE)
+                accounts[accountIndex] = feed.account
+                loaded += feed.posts
+                if (feed.nextCursor == null) {
+                    olderCursors.remove(accountId)
+                    historyComplete += accountId
+                } else {
+                    olderCursors[accountId] = feed.nextCursor
+                }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                errors += "${account.label}: ${failure.message ?: "Could not load older posts."}"
+            }
+        }
+
+        saveAccounts(accounts)
+        val latest = _state.value
+        _state.value = latest.copy(
+            accounts = accounts,
+            posts = (latest.posts.filter { it.createdAtEpochMillis >= cutoff } + loaded)
+                .distinctBy { "${it.accountId}:${it.id}" },
+            olderCursors = olderCursors,
+            historyComplete = historyComplete,
+            loading = false,
+            loadingOlder = false,
             error = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
         )
     }
@@ -129,6 +193,8 @@ class FeedController(private val api: SocialApi = SocialApi()) {
         _state.value = _state.value.copy(
             accounts = accounts,
             readPosts = readPosts,
+            olderCursors = _state.value.olderCursors - account.id,
+            historyComplete = _state.value.historyComplete - account.id,
             posts = _state.value.posts.filterNot { it.accountId == account.id },
             loading = false,
             error = revokeWarning,
