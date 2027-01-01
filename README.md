@@ -1,6 +1,8 @@
 # MastoSky
 
-Android-first Kotlin Multiplatform client for one oldest-to-newest timeline across multiple Mastodon and Bluesky accounts. The UI follows the phone's system light/dark appearance. Posts repeated across accounts are grouped by canonical status URI/URL, and replies are excluded from both timelines. Images render inline, URLs are clickable, and tapping a post opens a full-screen thread view with image alt text. Each account has a distinct timeline border and account-card color. A post is marked read after its images finish loading and it scrolls fully off-screen; read post IDs and timestamps are retained for 45 days. Read and older posts are hidden, and the timeline shows Inbox 0 when no unread recent posts remain.
+MastoSky is a read-only, multi-social-network client for Mastodon and Bluesky. It deliberately has no posting, replying, liking, or other social-interaction features. The timeline contains only posts from accounts you follow and posts they have reposted or boosted—no discovery feed or unrelated content.
+
+The wellness goal is a calmer, finite way to catch up and reach Inbox Zero. Posts appear in one oldest-to-newest timeline; a post becomes read only after its images finish loading and it scrolls fully off-screen. Read post IDs and timestamps are retained for 45 days, and read or older-than-45-day posts are hidden. The UI follows the phone's system light/dark appearance. Posts repeated across accounts are grouped by canonical status URI/URL, and replies are excluded from both timelines. Images render inline, URLs are clickable, and tapping a post opens a full-screen thread view with image alt text. Each account has a distinct timeline border and account-card color.
 
 ## Build
 
