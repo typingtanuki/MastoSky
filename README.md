@@ -1,37 +1,104 @@
 # MastoSky
 
-MastoSky is a read-only, multi-social-network client for Mastodon and Bluesky. It deliberately has no posting, replying, liking, or other social-interaction features. The timeline contains only posts from accounts you follow and posts they have reposted or boosted—no discovery feed or unrelated content.
+Social media with a finish line.
 
-The wellness goal is a calmer, finite way to catch up and reach Inbox Zero. Posts appear in one oldest-to-newest timeline; a post becomes read only after its images finish loading and it scrolls fully off-screen. Read post IDs and timestamps are retained for 45 days, and read or older-than-45-day posts are hidden. The UI follows the phone's system light/dark appearance. Posts repeated across accounts are grouped by canonical status URI/URL, and replies are excluded from both timelines. Images render inline, URLs are clickable, and tapping a post opens a full-screen thread view with image alt text. Each account has a distinct timeline border and account-card color.
+MastoSky is a read-only client for Mastodon and Bluesky. It brings posts from the providers' home and following timelines into one oldest-first inbox, so you can catch up and stop. It does not provide a separate discovery feed or controls to publish, reply, like, or repost.
 
-## Build
+## Features
 
-Requires JDK 21 and Android SDK Platform 35. Use the checked-in Gradle 8.14.3 wrapper:
+- One chronological timeline for multiple Mastodon and Bluesky accounts.
+- Replies are excluded from the main timeline.
+- Posts are marked read after their images finish loading or fail and the post scrolls fully off-screen.
+- Read posts are hidden, so the inbox can become empty.
+- Matching Mastodon status URLs or Bluesky AT Protocol URIs returned by multiple accounts are grouped. Matching is provider-specific and depends on the canonical identifier returned by the provider.
+- Account-colored cards, inline images, clickable links, and a full-screen post details view with comments and image alt text.
+- Light and dark appearance follows the phone's system setting.
+
+## How it works
+
+1. On sync, MastoSky requests one page of up to 40 items from each connected account's provider timeline.
+2. It combines fetched posts, excludes replies and posts older than 45 days, and shows unread posts oldest first.
+3. As you scroll, a post is marked read only after it has fully left the screen and its image requests have settled. A grouped post marks each account source as read.
+4. Read posts disappear from the timeline. If more provider pages are available within the 45-day window, use **Load older posts** at the top to fetch up to three more pages per account. Refreshing can add newer unread posts.
+
+The timeline only contains posts returned by pages it has fetched. **Inbox 0** means no unread posts remain in the available recent pages; it is not a promise that every post the provider has ever stored was fetched. Read markers are pruned when their post is older than 45 days, measured from the post's creation time.
+
+## Installation
+
+There is no public APK release listed for this repository. Android users can build the app from source using the instructions below. If you have permission to run GitHub Actions for the repository, you can manually dispatch the [Build debug APK workflow](.github/workflows/build-apk.yml) and download its artifact. The artifact expires after seven days and is a debug build, not a production release.
+
+## Getting started
+
+1. Open **Settings** with the gear icon, then choose **Add account**.
+2. Choose **Mastodon** or **Bluesky** in the **Connect account** dialog.
+3. For Mastodon, enter your HTTPS instance domain and select **Continue to sign in**. Approve access in the browser; MastoSky returns to the timeline after sign-in.
+4. For Bluesky, enter your handle and an app password, then select **Connect**. Create an app password in [Bluesky settings](https://bsky.app/settings/app-passwords); do not enter your main account password.
+5. Return to the timeline. Pull down from the top to refresh.
+
+In Settings, **Check login** verifies a Mastodon account, **Renew login** renews a Bluesky session, and **Remove account** removes an account from this device.
+
+## Platform support
+
+| Platform | Current support |
+| --- | --- |
+| Android | Android 7.0 (API 24) or later. The app targets Android API 35. No public APK release is currently listed. |
+| iOS | The project builds Kotlin Multiplatform framework targets, but this repository does not contain an installable iOS host app or public iOS distribution. |
+
+## Intentional limitations
+
+MastoSky is for reading, not interacting. It has no compose, reply, like, repost, or discovery controls. Replies can still be read in the post details view, which loads the provider's conversation or thread.
+
+MastoSky requests Mastodon's home timeline and Bluesky's following timeline rather than a discovery feed. Mastodon boosts are a current limitation: the app does not unwrap the API's nested `reblog` object, so a boost may not display the original post content correctly. The timeline also depends on the pages and history the providers return; it does not guarantee a complete archive.
+
+## Privacy and authentication
+
+MastoSky sends API requests to the Mastodon instance you enter and to Bluesky's `bsky.social` XRPC endpoint. Post images are loaded from HTTPS URLs supplied by the posts. The app sources and declared direct dependencies contain no analytics or telemetry integration.
+
+- **Mastodon:** MastoSky registers an OAuth client at the selected instance and requests the `read` scope. Sign-in opens the instance in the system browser and uses state validation and PKCE with the `mastosky://oauth` callback. **Check login** verifies the saved token; Mastodon access tokens do not use a standard refresh-token flow. To reauthorize, use **Add account** again.
+- **Bluesky:** The app password is used to create a Bluesky session. MastoSky stores the returned access and refresh tokens, renews an expired access token during timeline fetch, and retries that fetch. **Renew login** requests a session renewal manually. The read-only interface does not make the Bluesky session a provider-enforced read-only token.
+- **Local data:** Android stores account details, tokens, pending OAuth state, and read history in AndroidX EncryptedSharedPreferences backed by Android Keystore; Android backup is disabled. iOS uses Keychain. Read history is stored per account and post. Removing an account deletes its local credentials and read history even if provider sign-out fails; MastoSky reports that failure.
+
+## Development
+
+### Prerequisites and stack
+
+For Android builds, use JDK 21 and Android SDK Platform 35 with the checked-in Gradle 8.14.3 wrapper. The app uses Kotlin Multiplatform, Compose Multiplatform, Ktor, and Coil. The Android minimum SDK is API 24. Rust 1.85 or later is only needed for the Metafac APK factory.
+
+### Build, test, and install
+
+Run unit tests and assemble the debug APK:
 
 ```sh
 ./gradlew :composeApp:testDebugUnitTest :composeApp:assembleDebug
 ```
 
-The KMP module also declares iOS framework targets. Android builds use the Android Ktor engine; iOS uses Darwin. An iOS host app must register the `mastosky` URL scheme and forward `mastosky://oauth` callbacks to `receiveOAuthCallbackFromHost`.
-
-## Build a debug APK
-
-The versioned Metafac factory lives in `.metafac/apk-factory/`. With Rust 1.85+, JDK 21, and Android SDK Platform 35 installed, run from the repository root:
+To install the debug APK on a connected Android device or emulator:
 
 ```sh
+./gradlew :composeApp:installDebug
+```
+
+The APK is written to `composeApp/build/outputs/apk/debug/composeApp-debug.apk`. It is a debug build, not a signed production release.
+
+### Metafac APK factory
+
+From the repository root, the factory's locked tests and build command are:
+
+```sh
+cargo test --locked --manifest-path .metafac/apk-factory/Cargo.toml
 cargo run --locked --manifest-path .metafac/apk-factory/Cargo.toml
 ```
 
-It runs the fixed Android unit-test task, assembles the debug APK, then verifies the APK file exists and is non-empty. The output is `composeApp/build/outputs/apk/debug/composeApp-debug.apk`. No arbitrary Gradle task arguments are accepted. Build logs are retained by Metafac and referenced on failure.
+The factory runs the Android unit-test task, assembles the debug APK, and verifies that the expected APK is a non-empty file. It invokes fixed Gradle tasks with a 20-minute limit per task. Failures report bounded log output and a full-log path when available; the factory does not accept arbitrary Gradle task arguments.
 
-The GitHub Actions **Build debug APK** workflow runs only when manually dispatched. On success it uploads the debug APK as a seven-day artifact. It does not sign a release APK or install to a device.
+### GitHub Actions
 
-## Connect and manage accounts
+The **Build debug APK** workflow is manually dispatched. It tests the factory, runs the factory build, and uploads the APK as an artifact for seven days. It does not publish a GitHub Release or produce a production APK.
 
-Open **Settings** using the gear icon. Pull down from the top of the timeline to refresh.
+### iOS host integration
 
-- **Mastodon:** enter an HTTPS instance domain. MastoSky registers a read-only OAuth client, opens the instance authorization page in the system browser, and uses state validation plus PKCE through the `mastosky://oauth` callback. **Check login** verifies the saved token; Mastodon access tokens do not use a standard refresh-token flow. Use **Add account** again to reauthorize an existing account; its stored credentials are replaced.
-- **Bluesky:** enter a handle and app password. MastoSky creates a session, persists its access/refresh tokens, refreshes expired access tokens automatically during sync, and offers **Renew login** for explicit renewal. If the refresh token expires, add the account again with a new app password to replace its session.
-- **Remove:** asks for confirmation, attempts provider-side revocation/logout, then removes the local session and its saved read history. If provider logout fails, local removal still completes and the error is shown.
+The KMP module declares iOS framework targets but does not include an iOS app. A host app must register the `mastosky` URL scheme and forward `mastosky://oauth` callbacks to `receiveOAuthCallbackFromHost` in order to complete Mastodon sign-in.
 
-Android stores account tokens, OAuth-in-progress state, and read history in AndroidX EncryptedSharedPreferences backed by Android Keystore. iOS stores them in Keychain.
+## License
+
+MastoSky is licensed under the [MIT License](LICENSE).
