@@ -15,3 +15,7 @@ Run `source-wiki generate` to render all Source Wiki pages under `docs/` (Diáta
 
 Organize links in the root README under the four Diátaxis headings. The root README is for onboarding and navigation; keep each other page mono-thematic. For any folder `aaa` under `docs/` containing more than one Markdown page in its subtree, create the sibling `aaa.md` as a table of contents with links and short descriptions; put topic content in separate pages.
 <!-- END SOURCE-WIKI MANAGED INSTRUCTIONS -->
+
+## Git commits
+
+When a task makes repository changes, commit the finished in-scope changes before the final response without waiting for a separate commit request. Keep unrelated or user-authored changes out of the commit; split distinct deliverables when useful. Use the eval `commit` namespace for selective commits. Do not push unless asked.
