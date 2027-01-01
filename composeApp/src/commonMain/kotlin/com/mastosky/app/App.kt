@@ -116,11 +116,12 @@ fun App() {
     val listState = rememberLazyListState()
     val settledPostImages = remember { mutableStateMapOf<String, Boolean>() }
     val firstUnreadIndex = timeline.resumeIndex()
-    val showUnreadJump by remember(listState, firstUnreadIndex, screen) {
+    val firstUnreadListIndex = firstUnreadIndex?.plus(if (state.olderCursors.isEmpty()) 0 else 1)
+    val showUnreadJump by remember(listState, firstUnreadListIndex, screen) {
         derivedStateOf {
             screen == AppScreen.TIMELINE &&
-                firstUnreadIndex != null &&
-                listState.layoutInfo.visibleItemsInfo.none { it.index == firstUnreadIndex }
+                firstUnreadListIndex != null &&
+                listState.layoutInfo.visibleItemsInfo.none { it.index == firstUnreadListIndex }
         }
     }
     val colorScheme = if (isSystemInDarkTheme()) DarkPalette else LightPalette
@@ -133,7 +134,13 @@ fun App() {
         selectedPost = null
         screen = AppScreen.TIMELINE
     }
-    PlatformBackHandler(enabled = screen == AppScreen.DETAIL, onBack = closeDetail)
+    PlatformBackHandler(enabled = true) {
+        when (screen) {
+            AppScreen.DETAIL -> closeDetail()
+            AppScreen.SETTINGS -> screen = AppScreen.TIMELINE
+            AppScreen.TIMELINE -> scope.launch { controller.refresh() }
+        }
+    }
     var positionedAtResume by remember { mutableStateOf(false) }
 
     LaunchedEffect(controller) { controller.refresh() }
@@ -146,7 +153,7 @@ fun App() {
     LaunchedEffect(listState, state.posts, screen) {
         if (screen != AppScreen.TIMELINE) return@LaunchedEffect
         if (state.posts.isNotEmpty() && !positionedAtResume) {
-            firstUnreadIndex?.let { listState.scrollToItem(it) }
+            firstUnreadListIndex?.let { listState.scrollToItem(it) }
             positionedAtResume = true
         }
         if (state.posts.isEmpty()) return@LaunchedEffect
@@ -193,7 +200,7 @@ fun App() {
                         Column(Modifier.padding(top = 6.dp)) {
                             Text(if (screen == AppScreen.TIMELINE) "MastoSky" else "Settings", style = MaterialTheme.typography.headlineMedium)
                             if (screen == AppScreen.TIMELINE) {
-                                Text("One timeline · newest first", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("One timeline · oldest to newest", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
@@ -222,12 +229,23 @@ fun App() {
                                 modifier = Modifier.fillMaxSize(),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
+                                if (state.olderCursors.isNotEmpty()) {
+                                    item("load-older") {
+                                        TextButton(
+                                            enabled = !state.loading,
+                                            onClick = { scope.launch { controller.loadOlder() } },
+                                        ) {
+                                            Text(if (state.loadingOlder) "Loading older posts…" else "Load older posts")
+                                        }
+                                    }
+                                }
                                 if (timeline.posts.isEmpty()) {
                                     item("empty") {
                                         Text(
                                             when {
                                                 state.loading -> "Syncing accounts…"
                                                 state.accounts.isEmpty() -> "Add an account in Settings to load your timeline."
+                                                state.olderCursors.isNotEmpty() -> "No unread posts on this page. Load older posts to continue."
                                                 else -> "Inbox 0 · no unread posts from the last 45 days."
                                             },
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -251,7 +269,7 @@ fun App() {
                         if (showUnreadJump) {
                             Button(
                                 onClick = {
-                                    firstUnreadIndex?.let { index -> scope.launch { listState.animateScrollToItem(index) } }
+                                    firstUnreadListIndex?.let { index -> scope.launch { listState.animateScrollToItem(index) } }
                                 },
                                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
                             ) {
