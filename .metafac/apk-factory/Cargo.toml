@@ -1,0 +1,13 @@
+[package]
+name = "mastosky-apk-factory"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[dependencies]
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+metafac = { git = "https://github.com/typingtanuki/metafac.git", rev = "287b177016bfb20468bbbee51ce729d612048c4e" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3.13"
