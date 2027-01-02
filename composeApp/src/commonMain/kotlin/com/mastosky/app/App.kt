@@ -727,10 +727,8 @@ private fun PostImages(
     onImagesSettled: () -> Unit = {},
 ) {
     if (hideImages) {
-        if (showAltText) {
-            post.images.map { it.altText }.filter { it.isNotBlank() }.forEach { altText ->
-                Text(altText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+        if (showAltText) post.images.forEach { image ->
+            if (image.altText.isNotBlank()) ImageAltText(image.altText)
         }
         return
     }
@@ -748,14 +746,19 @@ private fun PostImages(
                 }
             },
         )
-        if (showAltText && image.altText.isNotBlank()) {
-            Text(
-                image.altText,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-        }
+        if (showAltText && image.altText.isNotBlank()) ImageAltText(image.altText)
+    }
+}
+
+@Composable
+private fun ImageAltText(text: String) {
+    Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+        Text(
+            "Alt text",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(text, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
