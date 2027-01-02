@@ -319,7 +319,7 @@ fun App() {
                                     },
                                 )
                             }
-                            if (!state.loading && state.olderCursors.isEmpty() && state.accounts.isNotEmpty()) {
+                            if (!state.loading && state.accounts.isNotEmpty()) {
                                 item("caught-up") {
                                     Box(
                                         Modifier.fillMaxWidth().fillParentMaxHeight(),
@@ -327,6 +327,12 @@ fun App() {
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                             Text("You are all caught up", style = MaterialTheme.typography.headlineSmall)
+                                            if (state.olderCursors.isNotEmpty()) {
+                                                Spacer(Modifier.height(8.dp))
+                                                TextButton(onClick = { scope.launch { controller.loadOlder() } }) {
+                                                    Text("Load older posts")
+                                                }
+                                            }
                                             Spacer(Modifier.height(8.dp))
                                             Text(
                                                 "Pull up from the bottom to refresh",
