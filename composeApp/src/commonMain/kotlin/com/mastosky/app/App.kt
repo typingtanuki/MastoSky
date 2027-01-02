@@ -128,6 +128,7 @@ fun App() {
     val bookmarksListState = rememberLazyListState()
     val bookmarkedPostKeys = remember(state.bookmarks) { state.bookmarks.mapTo(HashSet()) { it.post.bookmarkKey() } }
     val settledPostImages = remember { mutableStateMapOf<String, Boolean>() }
+    val revealedPostKeys = remember { mutableStateMapOf<String, Boolean>() }
     val bottomRefreshConnection = rememberBottomPullToRefreshConnection(
         listState = listState,
         isRefreshing = state.loading,
@@ -182,19 +183,21 @@ fun App() {
             Triple(
                 listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet(),
                 listState.isScrollInProgress,
-                settledPostImages.keys.toSet(),
+                settledPostImages.keys.toSet() + revealedPostKeys.keys.toSet(),
             )
-        }.collect { (visibleKeys, isScrolling, loadedImageKeys) ->
+        }.collect { (visibleKeys, isScrolling, readinessKeys) ->
             if (isScrolling) pendingReadKeys += previousVisibleKeys - visibleKeys
             val readyToMark = pendingReadKeys.filter { key ->
                 key !in visibleKeys && currentPosts[key]?.let { post ->
-                    state.preferences.hideImages || post.images.isEmpty() ||
-                        postImageReadinessKey(post) in loadedImageKeys
+                    (post.contentWarning.isNullOrBlank() || key in readinessKeys) &&
+                        (state.preferences.hideImages || post.images.isEmpty() ||
+                            postImageReadinessKey(post) in readinessKeys)
                 } == true
             }
             readyToMark.mapNotNull(currentPosts::get).forEach { post ->
                 controller.markRead(post)
                 settledPostImages.remove(postImageReadinessKey(post))
+                revealedPostKeys.remove(postKey(post))
             }
             pendingReadKeys.removeAll(readyToMark.toSet())
             previousVisibleKeys = visibleKeys
@@ -210,7 +213,9 @@ fun App() {
                         controller = controller,
                         preferences = state.preferences,
                         isBookmarked = post.bookmarkKey() in bookmarkedPostKeys,
+                        isContentRevealed = post.contentWarning.isNullOrBlank() || postKey(post) in revealedPostKeys,
                         onBookmarkClick = { controller.toggleBookmark(post) },
+                        onRevealContent = { revealedPostKeys[postKey(post)] = true },
                         onRequestLinkConfirmation = { pendingLink = it },
                         onBack = closeDetail,
                     )
@@ -278,7 +283,9 @@ fun App() {
                                     }
                                 }
                             }
-                            if (timeline.posts.isEmpty()) {
+                            if (timeline.posts.isEmpty() &&
+                                (state.loading || state.accounts.isEmpty() || state.olderCursors.isNotEmpty())
+                            ) {
                                 item("empty") {
                                     Text(
                                         when {
@@ -297,10 +304,12 @@ fun App() {
                                     post = post,
                                     accountColor = accountColors[post.accountId] ?: MaterialTheme.colorScheme.primary,
                                     isBookmarked = post.bookmarkKey() in bookmarkedPostKeys,
+                                    isContentRevealed = post.contentWarning.isNullOrBlank() || postKey(post) in revealedPostKeys,
                                     hideImages = state.preferences.hideImages,
                                     hideHashtags = state.preferences.hideHashtags,
                                     confirmLinkOpening = state.preferences.confirmLinkOpening,
                                     onBookmarkClick = { controller.toggleBookmark(post) },
+                                    onRevealContent = { revealedPostKeys[postKey(post)] = true },
                                     onRequestLinkConfirmation = { pendingLink = it },
                                     onImagesSettled = { settledPostImages[postImageReadinessKey(post)] = true },
                                     onClick = {
@@ -310,12 +319,30 @@ fun App() {
                                     },
                                 )
                             }
-                            item("refresh-hint") {
-                                Text(
-                                    if (state.loading && !state.loadingOlder) "Refreshing…" else "Pull up from the bottom to refresh",
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
-                                )
+                            if (!state.loading && state.olderCursors.isEmpty() && state.accounts.isNotEmpty()) {
+                                item("caught-up") {
+                                    Box(
+                                        Modifier.fillMaxWidth().fillParentMaxHeight(),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text("You are all caught up", style = MaterialTheme.typography.headlineSmall)
+                                            Spacer(Modifier.height(8.dp))
+                                            Text(
+                                                "Pull up from the bottom to refresh",
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                item("refresh-hint") {
+                                    Text(
+                                        if (state.loading && !state.loadingOlder) "Refreshing…" else "Pull up from the bottom to refresh",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                                    )
+                                }
                             }
                         }
                         if (showUnreadJump) {
@@ -408,10 +435,12 @@ fun App() {
                                 post = post,
                                 accountColor = accountColors[post.accountId] ?: MaterialTheme.colorScheme.primary,
                                 isBookmarked = true,
+                                isContentRevealed = post.contentWarning.isNullOrBlank() || postKey(post) in revealedPostKeys,
                                 hideImages = state.preferences.hideImages,
                                 hideHashtags = state.preferences.hideHashtags,
                                 confirmLinkOpening = state.preferences.confirmLinkOpening,
                                 onBookmarkClick = { controller.toggleBookmark(post) },
+                                onRevealContent = { revealedPostKeys[postKey(post)] = true },
                                 onRequestLinkConfirmation = { pendingLink = it },
                                 onClick = {
                                     detailReturnScreen = AppScreen.BOOKMARKS
@@ -634,10 +663,12 @@ private fun PostCard(
     post: TimelinePost,
     accountColor: Color,
     isBookmarked: Boolean,
+    isContentRevealed: Boolean,
     hideImages: Boolean,
     hideHashtags: Boolean,
     confirmLinkOpening: Boolean,
     onBookmarkClick: () -> Unit,
+    onRevealContent: () -> Unit,
     onRequestLinkConfirmation: (String) -> Unit,
     onImagesSettled: () -> Unit = {},
     onClick: () -> Unit,
@@ -671,8 +702,13 @@ private fun PostCard(
                 }
             }
             Spacer(Modifier.height(4.dp))
-            PostText(post.text, hideHashtags, confirmLinkOpening, onRequestLinkConfirmation)
-            PostImages(post, showAltText = false, hideImages = hideImages, onImagesSettled = onImagesSettled)
+            if (!isContentRevealed && !post.contentWarning.isNullOrBlank()) {
+                ContentWarningCard(post.contentWarning, onRevealContent)
+            } else {
+                PostText(post.text, post.links, hideHashtags, confirmLinkOpening, onRequestLinkConfirmation)
+                PostImages(post, showAltText = false, hideImages = hideImages, onImagesSettled = onImagesSettled)
+                PostMedia(post.media)
+            }
             Spacer(Modifier.height(6.dp))
             Text(
                 runCatching { Instant.fromEpochMilliseconds(post.createdAtEpochMillis).toString() }.getOrDefault(""),
@@ -726,33 +762,39 @@ private fun PostImages(
 @Composable
 private fun PostText(
     text: String,
+    links: List<PostLink>,
     hideHashtags: Boolean,
     confirmLinkOpening: Boolean,
     onRequestLinkConfirmation: (String) -> Unit,
 ) {
-    val visibleText = remember(text, hideHashtags) {
-        if (hideHashtags) hideHashtagsFromText(text) else text
+    val (visibleText, explicitLinks) = remember(text, links, hideHashtags) {
+        filterPostText(text, links, hideHashtags)
     }
     val linkColor = MaterialTheme.colorScheme.primary
-    val annotated = remember(visibleText, linkColor, confirmLinkOpening, onRequestLinkConfirmation) {
+    val annotated = remember(visibleText, explicitLinks, linkColor, confirmLinkOpening, onRequestLinkConfirmation) {
+        val detectedUrls = PostUrlPattern.findAll(visibleText).mapNotNull { match ->
+            val punctuation = match.value.takeLastWhile { it in ".,!?;:)]}" }
+            val label = match.value.dropLast(punctuation.length)
+            if (label.isEmpty()) return@mapNotNull null
+            val end = match.range.first + label.length
+            if (explicitLinks.any { it.start < end && it.end > match.range.first }) return@mapNotNull null
+            PostLink(match.range.first, end, if (label.startsWith("www.", ignoreCase = true)) "https://$label" else label)
+        }.toList()
+        val allLinks = (explicitLinks + detectedUrls).sortedBy { it.start }
         buildAnnotatedString {
             var cursor = 0
-            PostUrlPattern.findAll(visibleText).forEach { match ->
-                val punctuation = match.value.takeLastWhile { it in ".,!?;:)]}" }
-                val url = match.value.dropLast(punctuation.length)
-                append(visibleText.substring(cursor, match.range.first))
-                if (url.isNotEmpty()) {
-                    val target = if (url.startsWith("www.", ignoreCase = true)) "https://$url" else url
-                    val styles = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-                    val link = if (confirmLinkOpening) {
-                        LinkAnnotation.Url(target, styles) { onRequestLinkConfirmation(target) }
-                    } else {
-                        LinkAnnotation.Url(target, styles)
-                    }
-                    withLink(link) { append(url) }
+            allLinks.forEach { linkInfo ->
+                if (linkInfo.start < cursor || linkInfo.end > visibleText.length) return@forEach
+                append(visibleText.substring(cursor, linkInfo.start))
+                val target = linkInfo.url
+                val styles = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                val link = if (confirmLinkOpening) {
+                    LinkAnnotation.Url(target, styles) { onRequestLinkConfirmation(target) }
+                } else {
+                    LinkAnnotation.Url(target, styles)
                 }
-                append(punctuation)
-                cursor = match.range.last + 1
+                withLink(link) { append(visibleText.substring(linkInfo.start, linkInfo.end)) }
+                cursor = linkInfo.end
             }
             append(visibleText.substring(cursor))
         }
@@ -761,12 +803,36 @@ private fun PostText(
 }
 
 @Composable
+private fun ContentWarningCard(warning: String?, onReveal: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+        Text(
+            warning?.takeIf { it.isNotBlank() } ?: "Sensitive content",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        TextButton(onClick = onReveal) { Text("Show content") }
+    }
+}
+
+@Composable
+private fun PostMedia(media: List<TimelineMedia>) {
+    media.forEach { item ->
+        if (item.altText.isNotBlank()) {
+            Text(item.altText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        InlineMediaPlayer(item)
+    }
+}
+
+@Composable
 private fun PostThreadScreen(
     post: TimelinePost,
     controller: FeedController,
     preferences: AppPreferences,
     isBookmarked: Boolean,
+    isContentRevealed: Boolean,
     onBookmarkClick: () -> Unit,
+    onRevealContent: () -> Unit,
     onRequestLinkConfirmation: (String) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -809,8 +875,13 @@ private fun PostThreadScreen(
                 Column {
                     Text(post.author, style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
-                    PostText(post.text, preferences.hideHashtags, preferences.confirmLinkOpening, onRequestLinkConfirmation)
-                    PostImages(post, showAltText = true, hideImages = preferences.hideImages)
+                    if (!isContentRevealed && !post.contentWarning.isNullOrBlank()) {
+                        ContentWarningCard(post.contentWarning, onRevealContent)
+                    } else {
+                        PostText(post.text, post.links, preferences.hideHashtags, preferences.confirmLinkOpening, onRequestLinkConfirmation)
+                        PostImages(post, showAltText = true, hideImages = preferences.hideImages)
+                        PostMedia(post.media)
+                    }
                     Spacer(Modifier.height(8.dp))
                     Text(
                         runCatching { Instant.fromEpochMilliseconds(post.createdAtEpochMillis).toString() }.getOrDefault(""),
@@ -848,6 +919,7 @@ private fun PostThreadScreen(
                             Spacer(Modifier.height(4.dp))
                             PostText(
                                 comment.text,
+                                comment.links,
                                 preferences.hideHashtags,
                                 preferences.confirmLinkOpening,
                                 onRequestLinkConfirmation,

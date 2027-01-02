@@ -1,6 +1,13 @@
 package com.mastosky.app
 
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.interop.UIKitViewController
+import androidx.compose.ui.unit.dp
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.darwin.Darwin
 import io.ktor.client.plugins.HttpTimeout
@@ -17,6 +24,8 @@ import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.Json
+import platform.AVFoundation.AVPlayer
+import platform.AVKit.AVPlayerViewController
 import platform.CommonCrypto.CC_SHA256
 import platform.CoreFoundation.CFDictionary
 import platform.Foundation.NSData
@@ -111,6 +120,25 @@ private fun keychainQuery(key: String) = NSMutableDictionary().apply {
     setObject(kSecClassGenericPassword, forKey = kSecClass)
     setObject(KEYCHAIN_SERVICE, forKey = kSecAttrService)
     setObject(key, forKey = kSecAttrAccount)
+}
+
+@Composable
+actual fun InlineMediaPlayer(media: TimelineMedia) {
+    val player = remember(media.url) {
+        AVPlayer(uRL = NSURL(string = media.url)!!)
+    }
+    DisposableEffect(player) {
+        onDispose { player.pause() }
+    }
+    UIKitViewController(
+        factory = {
+            AVPlayerViewController().apply {
+                this.player = player
+                showsPlaybackControls = true
+            }
+        },
+        modifier = Modifier.fillMaxWidth().height(if (media.kind == TimelineMediaKind.AUDIO) 76.dp else 240.dp),
+    )
 }
 
 @Suppress("UNUSED_PARAMETER")

@@ -5,6 +5,15 @@ import android.content.Intent
 import android.net.Uri
 
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.activity.compose.setContent
@@ -85,6 +94,31 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         intent.dataString?.takeIf { Uri.parse(it).scheme == "mastosky" }?.let(::updateOAuthCallback)
     }
+}
+
+@Composable
+actual fun InlineMediaPlayer(media: TimelineMedia) {
+    val context = LocalContext.current
+    val player = androidx.compose.runtime.remember(media.url) {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItem(MediaItem.fromUri(media.url))
+            playWhenReady = false
+            prepare()
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(player) {
+        onDispose { player.release() }
+    }
+    AndroidView(
+        factory = { viewContext ->
+            PlayerView(viewContext).apply {
+                this.player = player
+                useController = true
+            }
+        },
+        update = { it.player = player },
+        modifier = Modifier.fillMaxWidth().height(if (media.kind == TimelineMediaKind.AUDIO) 76.dp else 240.dp),
+    )
 }
 
 @Composable

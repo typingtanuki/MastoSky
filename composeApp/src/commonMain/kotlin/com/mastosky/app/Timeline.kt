@@ -12,11 +12,26 @@ data class PostSource(
 @kotlinx.serialization.Serializable
 data class TimelineImage(val url: String, val altText: String)
 
+@kotlinx.serialization.Serializable
+enum class TimelineMediaKind { AUDIO, VIDEO }
+
+@kotlinx.serialization.Serializable
+data class TimelineMedia(
+    val url: String,
+    val kind: TimelineMediaKind,
+    val altText: String = "",
+    val previewUrl: String? = null,
+)
+
+@kotlinx.serialization.Serializable
+data class PostLink(val start: Int, val end: Int, val url: String)
+
 data class TimelineComment(
     val id: String,
     val author: String,
     val text: String,
     val createdAtEpochMillis: Long,
+    val links: List<PostLink> = emptyList(),
 )
 
 /** A rendered post may represent the same status returned by several accounts. */
@@ -32,7 +47,10 @@ data class TimelinePost(
     val canonicalId: String? = null,
     val isRepost: Boolean = false,
     val repostedBy: String? = null,
+    val contentWarning: String? = null,
+    val links: List<PostLink> = emptyList(),
     val images: List<TimelineImage> = emptyList(),
+    val media: List<TimelineMedia> = emptyList(),
     val sources: List<PostSource> = listOf(PostSource(accountId, id, createdAtEpochMillis)),
 ) {
     fun bookmarkKey(): String =
@@ -64,7 +82,7 @@ class TimelineState(
     private val sourcePosts: List<TimelinePost>,
     readPosts: Set<ReadPost>,
     private val nowEpochMillis: Long = Clock.System.now().toEpochMilliseconds(),
-    showReposts: Boolean = true,
+    private val showReposts: Boolean = true,
 ) {
     private val cutoffEpochMillis = nowEpochMillis - READ_RETENTION_MILLIS
     val readPosts: Set<ReadPost> = readPosts.filter { it.createdAtEpochMillis >= cutoffEpochMillis }.toSet()
@@ -92,7 +110,7 @@ class TimelineState(
             next[readPost.key()] = readPost
         }
         val updated = next.values.toSet()
-        return if (updated == readPosts) this else TimelineState(sourcePosts, updated, nowEpochMillis)
+        return if (updated == readPosts) this else TimelineState(sourcePosts, updated, nowEpochMillis, showReposts)
     }
 }
 
@@ -119,8 +137,48 @@ private fun mergeDuplicatePosts(posts: List<TimelinePost>): List<TimelinePost> {
 
 private val HashtagPattern = Regex("""(?m)(^|\s)#[\p{L}\p{M}\p{N}_]+""")
 
-internal fun hideHashtagsFromText(text: String): String =
-    HashtagPattern.replace(text) { it.groupValues[1] }
-        .replace(Regex("[ \\t]{2,}"), " ")
-        .replace(Regex("[ \\t]+([,.;!?])"), "$1")
-        .trim()
+internal fun hideHashtagsFromText(text: String): String = filterPostText(text, emptyList(), true).first
+
+internal fun filterPostText(
+    text: String,
+    links: List<PostLink>,
+    hideHashtags: Boolean,
+): Pair<String, List<PostLink>> {
+    if (!hideHashtags) return text to links
+    val matches = HashtagPattern.findAll(text).toList()
+    if (matches.isEmpty()) return text to links
+    val output = StringBuilder()
+    val replacements = mutableListOf<Pair<MatchResult, Int>>()
+    var cursor = 0
+    matches.forEach { match ->
+        output.append(text.substring(cursor, match.range.first))
+        val punctuationFollows = text.getOrNull(match.range.last + 1) in listOf(',', '.', ';', '!', '?')
+        val replacement = if (punctuationFollows) "" else match.groupValues[1]
+        val actualReplacement = if (replacement.isNotEmpty() && replacement.all(Char::isWhitespace) &&
+            output.lastOrNull()?.isWhitespace() == true
+        ) {
+            ""
+        } else {
+            replacement
+        }
+        output.append(actualReplacement)
+        replacements += match to actualReplacement.length
+        cursor = match.range.last + 1
+    }
+    output.append(text.substring(cursor))
+    val untrimmed = output.toString()
+    val trimStart = untrimmed.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) untrimmed.length else it }
+    val visibleText = untrimmed.trim()
+    val visibleLinks = links.mapNotNull { link ->
+        if (matches.any { match -> match.range.first < link.end && match.range.last + 1 > link.start }) {
+            return@mapNotNull null
+        }
+        val removedBefore = replacements.sumOf { (match, replacementLength) ->
+            if (match.range.last + 1 <= link.start) match.value.length - replacementLength else 0
+        }
+        val start = link.start - removedBefore - trimStart
+        val end = link.end - removedBefore - trimStart
+        if (start < 0 || end > visibleText.length || start >= end) null else link.copy(start = start, end = end)
+    }
+    return visibleText to visibleLinks
+}

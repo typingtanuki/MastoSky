@@ -43,6 +43,8 @@ data class AccountFeed(
 )
 data class MastodonOAuthStart(val authorizationUrl: String, val pending: PendingMastodonOAuth)
 
+internal data class ParsedPostText(val text: String, val links: List<PostLink>)
+
 expect fun createOAuthState(): String
 expect fun createOAuthVerifier(): String
 expect fun createOAuthChallenge(verifier: String): String
@@ -223,7 +225,8 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
                     val id = reply.string("id") ?: return@mapNotNull null
                     val createdAt = reply.string("created_at")?.toEpochMillis() ?: return@mapNotNull null
                     val author = reply["account"]?.jsonObject?.string("acct") ?: "Unknown"
-                    TimelineComment(id, "@$author", reply.string("content").orEmpty().htmlToText(), createdAt)
+                    val parsed = reply.string("content").orEmpty().htmlToPostText(account.baseUrl)
+                    TimelineComment(id, "@$author", parsed.text, createdAt, parsed.links)
                 }
             }
             SocialService.BLUESKY -> {
@@ -376,7 +379,8 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
             val createdAt = (record.string("createdAt") ?: post.string("indexedAt"))?.toEpochMillis()
                 ?: return@forEach
             val author = post["author"]?.jsonObject?.string("handle") ?: "Unknown"
-            output += TimelineComment(id, "@$author", record.string("text").orEmpty(), createdAt)
+            val text = record.string("text").orEmpty()
+            output += TimelineComment(id, "@$author", text, createdAt, parseBlueskyLinks(record, text))
             collectBlueskyReplies(nested, output, depth + 1)
         }
     }
@@ -445,13 +449,26 @@ internal fun JsonElement.toMastodonPost(account: SocialAccount): TimelinePost? {
     val createdAt = status.string("created_at")?.toEpochMillis() ?: return null
     val author = contentStatus["account"]?.jsonObject?.string("acct") ?: account.handle
     val repostedBy = if (reblog == null) null else status["account"]?.jsonObject?.string("acct")?.let { "@$it" }
-    val images = contentStatus["media_attachments"]?.jsonArray.orEmpty().mapNotNull { attachment ->
-        val image = attachment.jsonObject
-        if (image.string("type") != "image") return@mapNotNull null
-        val url = image.string("url")?.takeIf { it.startsWith("https://", ignoreCase = true) }
-            ?: return@mapNotNull null
-        TimelineImage(url, image.string("description").orEmpty())
+    val images = mutableListOf<TimelineImage>()
+    val media = mutableListOf<TimelineMedia>()
+    contentStatus["media_attachments"]?.jsonArray.orEmpty().forEach { attachment ->
+        val item = attachment.jsonObject
+        val url = item.string("url")?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: return@forEach
+        val altText = item.string("description").orEmpty()
+        when (item.string("type")) {
+            "image" -> images += TimelineImage(url, altText)
+            "audio" -> media += TimelineMedia(url, TimelineMediaKind.AUDIO, altText)
+            "video", "gifv" -> media += TimelineMedia(
+                url,
+                TimelineMediaKind.VIDEO,
+                altText,
+                item.string("preview_url")?.takeIf { it.startsWith("https://", ignoreCase = true) },
+            )
+        }
     }
+    val parsedText = contentStatus.string("content").orEmpty().htmlToPostText(account.baseUrl)
+    val warning = contentStatus.string("spoiler_text").orEmpty().trim().takeIf { it.isNotEmpty() }
+        ?: "Sensitive content".takeIf { contentStatus.string("sensitive") == "true" }
     val originalId = contentStatus.string("id") ?: id
     return TimelinePost(
         id = id,
@@ -459,12 +476,15 @@ internal fun JsonElement.toMastodonPost(account: SocialAccount): TimelinePost? {
         accountName = "Mastodon · ${account.handle}",
         service = SocialService.MASTODON,
         author = "@$author",
-        text = contentStatus.string("content").orEmpty().htmlToText(),
+        text = parsedText.text,
         createdAtEpochMillis = createdAt,
         canonicalId = contentStatus.string("url") ?: "mastodon:${account.baseUrl}:$originalId",
         isRepost = reblog != null,
         repostedBy = repostedBy,
+        contentWarning = warning,
+        links = parsedText.links,
         images = images,
+        media = media,
     )
 }
 
@@ -494,23 +514,34 @@ internal fun JsonElement.toBlueskyPost(account: SocialAccount): TimelinePost? {
             ?: return@mapNotNull null
         TimelineImage(url, fields.string("alt").orEmpty())
     }
-    val external = embed?.get("external")?.jsonObject
+    val mediaEmbed = embed?.get("media")?.jsonObject ?: embed
+    val external = mediaEmbed?.get("external")?.jsonObject ?: embed?.get("external")?.jsonObject
     val externalImage = external?.string("thumb")
         ?.takeIf { it.startsWith("https://", ignoreCase = true) }
         ?.let { TimelineImage(it, external.string("description").orEmpty()) }
     val allImages = images.ifEmpty { listOfNotNull(externalImage) }
+    val playlist = mediaEmbed?.string("playlist")
+        ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+    val media = listOfNotNull(
+        playlist?.let { TimelineMedia(it, TimelineMediaKind.VIDEO, mediaEmbed?.string("alt").orEmpty(), mediaEmbed?.string("thumbnail")) },
+        external?.let { audioExternalMedia(it) },
+    )
+    val text = record.string("text").orEmpty()
     return TimelinePost(
         id = id,
         accountId = account.id,
         accountName = "Bluesky · @${account.handle}",
         service = SocialService.BLUESKY,
         author = "@$author",
-        text = record.string("text").orEmpty(),
+        text = text,
         createdAtEpochMillis = createdAt,
         canonicalId = "atproto:$id",
         isRepost = isRepost,
         repostedBy = repostedBy,
+        contentWarning = blueskyContentWarning(post, record),
+        links = parseBlueskyLinks(record, text),
         images = allImages,
+        media = media,
     )
 }
 
@@ -538,20 +569,126 @@ private val HtmlAnchorPattern = Regex(
     setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
 )
 
-private fun String.htmlToText(): String = HtmlAnchorPattern.replace(this) { match ->
-    val url = match.groupValues[1].replace("&amp;", "&")
-    val label = match.groupValues[2].replace(Regex("<[^>]*>"), "").trim()
-    when {
-        label.isBlank() -> url
-        label.contains(url, ignoreCase = true) -> label
-        else -> "$label $url"
+private fun String.htmlToPostText(baseUrl: String): ParsedPostText {
+    val output = StringBuilder()
+    val links = mutableListOf<PostLink>()
+    var cursor = 0
+    HtmlAnchorPattern.findAll(this).forEach { match ->
+        output.append(cleanHtmlText(substring(cursor, match.range.first)))
+        val label = cleanHtmlText(match.groupValues[2]).trim()
+        val href = decodeHtmlEntities(match.groupValues[1]).trim()
+        val target = when {
+            href.startsWith("https://", ignoreCase = true) || href.startsWith("http://", ignoreCase = true) -> href
+            href.startsWith("/") -> baseUrl.trimEnd('/') + href
+            else -> null
+        }
+        val displayText = label.ifEmpty { href }
+        if (displayText.isNotEmpty()) {
+            val start = output.length
+            output.append(displayText)
+            if (target != null) links += PostLink(start, output.length, target)
+        }
+        cursor = match.range.last + 1
     }
-}.replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
-    .replace(Regex("</p\\s*>", RegexOption.IGNORE_CASE), "\n\n")
-    .replace(Regex("<[^>]*>"), "")
+    output.append(cleanHtmlText(substring(cursor)))
+    val untrimmed = output.toString()
+    val trimStart = untrimmed.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) untrimmed.length else it }
+    val trimEnd = untrimmed.indexOfLast { !it.isWhitespace() } + 1
+    val text = untrimmed.substring(trimStart, trimEnd.coerceAtLeast(trimStart))
+    return ParsedPostText(
+        text,
+        links.mapNotNull { link ->
+            val start = link.start - trimStart
+            val end = link.end - trimStart
+            if (start < 0 || end > text.length || start >= end) null else link.copy(start = start, end = end)
+        },
+    )
+}
+
+private fun cleanHtmlText(html: String): String = decodeHtmlEntities(
+    html.replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+        .replace(Regex("</p\\s*>", RegexOption.IGNORE_CASE), "\n\n")
+        .replace(Regex("<[^>]*>"), ""),
+)
+
+private fun decodeHtmlEntities(value: String): String = value
     .replace("&amp;", "&")
     .replace("&lt;", "<")
     .replace("&gt;", ">")
     .replace("&quot;", "\"")
     .replace("&#39;", "'")
-    .trim()
+    .replace("&nbsp;", " ")
+
+private fun audioExternalMedia(external: JsonObject): TimelineMedia? {
+    val url = external.string("uri")?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: return null
+    val mimeType = external.string("mimeType").orEmpty()
+    val path = url.substringBefore('?').lowercase()
+    return if (mimeType.startsWith("audio/") || listOf(".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav").any(path::endsWith)) {
+        TimelineMedia(url, TimelineMediaKind.AUDIO, external.string("description").orEmpty())
+    } else {
+        null
+    }
+}
+
+private fun parseBlueskyLinks(record: JsonObject, text: String): List<PostLink> =
+    record["facets"]?.jsonArray.orEmpty().flatMap { facet ->
+        val value = facet.jsonObject
+        val index = value["index"]?.jsonObject ?: return@flatMap emptyList()
+        val start = index.string("byteStart")?.toIntOrNull()?.let { utf8OffsetToUtf16(text, it) }
+            ?: return@flatMap emptyList()
+        val end = index.string("byteEnd")?.toIntOrNull()?.let { utf8OffsetToUtf16(text, it) }
+            ?: return@flatMap emptyList()
+        if (start >= end || end > text.length) return@flatMap emptyList()
+        value["features"]?.jsonArray.orEmpty().mapNotNull { feature ->
+            val item = feature.jsonObject
+            when (item.string("\$type")) {
+                "app.bsky.richtext.facet#link" -> item.string("uri")?.let { PostLink(start, end, it) }
+                "app.bsky.richtext.facet#mention" -> item.string("did")?.let { PostLink(start, end, "https://bsky.app/profile/$it") }
+                "app.bsky.richtext.facet#tag" -> item.string("tag")?.let { PostLink(start, end, "https://bsky.app/hashtag/${it.encodeURLParameter()}") }
+                else -> null
+            }
+        }
+    }.distinctBy { "${it.start}:${it.end}:${it.url}" }
+
+private fun utf8OffsetToUtf16(text: String, byteOffset: Int): Int? {
+    if (byteOffset < 0) return null
+    var bytes = 0
+    var chars = 0
+    while (chars < text.length && bytes < byteOffset) {
+        val current = text[chars]
+        val surrogatePair = current in '\uD800'..'\uDBFF' &&
+            chars + 1 < text.length && text[chars + 1] in '\uDC00'..'\uDFFF'
+        val bytesInChar = when {
+            surrogatePair -> 4
+            current.code <= 0x7F -> 1
+            current.code <= 0x7FF -> 2
+            else -> 3
+        }
+        if (bytes + bytesInChar > byteOffset) return null
+        bytes += bytesInChar
+        chars += if (surrogatePair) 2 else 1
+    }
+    return chars.takeIf { bytes == byteOffset }
+}
+
+private fun blueskyContentWarning(post: JsonObject, record: JsonObject): String? {
+    val labels = mutableListOf<String>()
+    fun collect(element: JsonElement?) {
+        when (element) {
+            is JsonArray -> element.forEach(::collect)
+            is JsonObject -> {
+                element.string("val")?.let(labels::add)
+                collect(element["values"])
+            }
+            else -> Unit
+        }
+    }
+    collect(post["labels"])
+    collect(record["labels"])
+    val warningLabels = labels.distinct().filter { label ->
+        val normalized = label.lowercase()
+        normalized in setOf("porn", "sexual", "nudity", "graphic-media", "gore", "spoiler", "sensitive", "!warn") ||
+            normalized.startsWith("content-warning")
+    }
+    return warningLabels.takeIf { it.isNotEmpty() }?.joinToString(", ") { it.removePrefix("!").replace('-', ' ') }
+}

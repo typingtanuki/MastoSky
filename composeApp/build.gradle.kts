@@ -37,6 +37,9 @@ kotlin {
         }
         androidMain.dependencies {
             implementation(libs.androidx.activity.compose)
+            implementation(libs.media3.exoplayer)
+            implementation(libs.media3.exoplayer.hls)
+            implementation(libs.media3.ui)
             implementation(libs.ktor.client.android)
             implementation(libs.androidx.security.crypto)
         }

@@ -13,7 +13,8 @@ MastoSky is a read-only client for Mastodon and Bluesky. It brings posts from th
 - Posts are marked read after their images finish loading or fail and the post scrolls fully off-screen.
 - Read posts are hidden, so the inbox can become empty.
 - Matching Mastodon status URLs or Bluesky AT Protocol URIs returned by multiple accounts are grouped. Matching is provider-specific and depends on the canonical identifier returned by the provider.
-- Account-colored cards, inline images, clickable links, and a full-screen post details view with comments and image alt text.
+- Account-colored cards, inline images, clickable link labels, and a full-screen post details view with comments and image alt text.
+- Tap-to-reveal content warnings and inline audio/video players that never autoplay.
 - Repost markers with a setting to hide reposts, plus per-post bookmarks collected newest-saved first.
 - Settings to hide hashtags and images or require confirmation before opening links.
 - Light and dark appearance follows the phone's system setting.
@@ -23,7 +24,7 @@ MastoSky is a read-only client for Mastodon and Bluesky. It brings posts from th
 1. On sync, MastoSky requests one page of up to 40 items from each connected account's provider timeline.
 2. It combines fetched posts, excludes replies and posts older than 45 days, and shows unread posts oldest first.
 3. As you scroll, a post is marked read only after it has fully left the screen and its image requests have settled. When images are hidden, image loading does not block read tracking. A grouped post marks each account source as read.
-4. Read posts disappear from the timeline. If more provider pages are available within the 45-day window, use **Load older posts** at the top to fetch up to three more pages per account. Pull up from the bottom of the timeline to refresh.
+4. Read posts disappear from the timeline. If more provider pages are available within the 45-day window, use **Load older posts** at the top to fetch up to three more pages per account. Pull up from the bottom of the timeline to refresh. At the end of the loaded feed, a full-height **You are all caught up** screen marks the stopping point.
 
 The timeline only contains posts returned by pages it has fetched. **Inbox 0** means no unread posts remain in the available recent pages; it is not a promise that every post the provider has ever stored was fetched. Read markers are pruned when their timeline event is older than 45 days.
 
@@ -56,7 +57,7 @@ MastoSky requests Mastodon's home timeline and Bluesky's following timeline rath
 
 ## Privacy and authentication
 
-MastoSky sends API requests to the Mastodon instance you enter and to Bluesky's `bsky.social` XRPC endpoint. Post images are loaded from HTTPS URLs supplied by the posts. The app sources and declared direct dependencies contain no analytics or telemetry integration.
+MastoSky sends API requests to the Mastodon instance you enter and to Bluesky's `bsky.social` XRPC endpoint. Post images and audio/video media are loaded from HTTPS URLs supplied by the posts; players remain paused until the user starts playback. The app sources and declared direct dependencies contain no analytics or telemetry integration.
 
 - **Mastodon:** MastoSky registers an OAuth client at the selected instance and requests the `read` scope. Sign-in opens the instance in the system browser and uses state validation and PKCE with the `mastosky://oauth` callback. **Check login** verifies the saved token; Mastodon access tokens do not use a standard refresh-token flow. To reauthorize, use **Add account** again.
 - **Bluesky:** The app password is used to create a Bluesky session. MastoSky stores the returned access and refresh tokens, renews an expired access token during timeline fetch, and retries that fetch. **Renew login** requests a session renewal manually. The read-only interface does not make the Bluesky session a provider-enforced read-only token.

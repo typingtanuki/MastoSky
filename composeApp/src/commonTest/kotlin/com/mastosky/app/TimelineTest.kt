@@ -62,10 +62,18 @@ class TimelineTest {
         assertNull(reply.toMastodonPost(account))
 
         val post = Json.parseToJsonElement(
-            """{"id":"p1","url":"https://social.example/p1","created_at":"2025-01-01T00:00:00Z","account":{"acct":"writer"},"content":"photo","media_attachments":[{"type":"image","url":"https://cdn.example/image.jpg","description":"A blue sky"}]}""",
+            """{"id":"p1","url":"https://social.example/p1","created_at":"2025-01-01T00:00:00Z","account":{"acct":"writer"},"content":"photo","spoiler_text":"A sensitive photo","sensitive":true,"media_attachments":[{"type":"image","url":"https://cdn.example/image.jpg","description":"A blue sky"},{"type":"video","url":"https://cdn.example/clip.mp4","preview_url":"https://cdn.example/clip.jpg","description":"A short clip"},{"type":"audio","url":"https://cdn.example/track.mp3","description":"A song"}]}""",
         ).toMastodonPost(account)
         assertEquals("https://social.example/p1", post?.canonicalId)
         assertEquals(listOf(TimelineImage("https://cdn.example/image.jpg", "A blue sky")), post?.images)
+        assertEquals("A sensitive photo", post?.contentWarning)
+        assertEquals(
+            listOf(
+                TimelineMedia("https://cdn.example/clip.mp4", TimelineMediaKind.VIDEO, "A short clip", "https://cdn.example/clip.jpg"),
+                TimelineMedia("https://cdn.example/track.mp3", TimelineMediaKind.AUDIO, "A song"),
+            ),
+            post?.media,
+        )
     }
 
     @Test
@@ -86,6 +94,33 @@ class TimelineTest {
             """{"post":{"uri":"at://did/post/nested","indexedAt":"2025-01-01T00:00:00Z","record":{"text":"nested photo","createdAt":"2025-01-01T00:00:00Z","embed":{"images":[{"url":"https://cdn.example/nested.jpg","alt":"Nested image"}]}}}}""",
         ).toBlueskyPost(account)
         assertEquals(listOf(TimelineImage("https://cdn.example/nested.jpg", "Nested image")), nestedImage?.images)
+    }
+
+    @Test
+    fun parsesBlueskyRichTextVideoAndContentWarning() {
+        val post = Json.parseToJsonElement(
+            """{"post":{"uri":"at://did:plc:writer/app.bsky.feed.post/rich","indexedAt":"2025-01-01T00:00:00Z","author":{"handle":"writer.bsky.social"},"record":{"text":"😀 see @writer and #calm","createdAt":"2025-01-01T00:00:00Z","facets":[{"index":{"byteStart":9,"byteEnd":16},"features":[{"${'$'}type":"app.bsky.richtext.facet#mention","did":"did:plc:writer"}]},{"index":{"byteStart":21,"byteEnd":26},"features":[{"${'$'}type":"app.bsky.richtext.facet#tag","tag":"calm"}]}],"labels":{"values":[{"val":"graphic-media"}]}},"embed":{"${'$'}type":"app.bsky.embed.video#view","playlist":"https://video.bsky.app/watch/clip/playlist.m3u8","thumbnail":"https://cdn.example/thumb.jpg","alt":"River"}}}""",
+        ).toBlueskyPost(account(SocialService.BLUESKY))
+
+        assertEquals("graphic media", post?.contentWarning)
+        assertEquals(
+            listOf(
+                PostLink(7, 14, "https://bsky.app/profile/did:plc:writer"),
+                PostLink(19, 24, "https://bsky.app/hashtag/calm"),
+            ),
+            post?.links,
+        )
+        assertEquals(
+            listOf(
+                TimelineMedia(
+                    "https://video.bsky.app/watch/clip/playlist.m3u8",
+                    TimelineMediaKind.VIDEO,
+                    "River",
+                    "https://cdn.example/thumb.jpg",
+                ),
+            ),
+            post?.media,
+        )
     }
 
     @Test
@@ -118,6 +153,15 @@ class TimelineTest {
             Instant.parse("2025-05-01T00:00:00Z").toEpochMilliseconds(),
             repost?.createdAtEpochMillis,
         )
+    }
+
+    @Test
+    fun markingAnOriginalReadDoesNotReintroduceHiddenReposts() {
+        val original = post("original", "account-a", 200)
+        val repost = post("repost", "account-b", 300).copy(isRepost = true)
+        val state = TimelineState(listOf(original, repost), emptySet(), nowEpochMillis = 10_000, showReposts = false)
+
+        assertEquals(emptyList(), state.markRead(original).posts)
     }
 
     @Test
@@ -156,15 +200,32 @@ class TimelineTest {
             "Read, then https://example.test/#fragment",
             hideHashtagsFromText("Read #wellness, then https://example.test/#fragment"),
         )
+        assertEquals(
+            "Read, then article",
+            filterPostText(
+                "Read #hide, then article",
+                listOf(PostLink(17, 24, "https://example.test/article")),
+                hideHashtags = true,
+            ).first,
+        )
+        assertEquals(
+            listOf(PostLink(11, 18, "https://example.test/article")),
+            filterPostText(
+                "Read #hide, then article",
+                listOf(PostLink(17, 24, "https://example.test/article")),
+                hideHashtags = true,
+            ).second,
+        )
     }
 
     @Test
-    fun mastodonLinkTargetsSurviveHtmlConversion() {
+    fun mastodonLinkLabelsHideUrlsAndRemainClickable() {
         val post = Json.parseToJsonElement(
             """{"id":"link1","created_at":"2025-01-01T00:00:00Z","content":"<p>Read <a href=\"https://news.example/story?x=1&amp;y=2\">the story</a></p>","account":{"acct":"writer"}}""",
         ).toMastodonPost(account(SocialService.MASTODON))
 
-        assertEquals("Read the story https://news.example/story?x=1&y=2", post?.text)
+        assertEquals("Read the story", post?.text)
+        assertEquals(listOf(PostLink(5, 14, "https://news.example/story?x=1&y=2")), post?.links)
     }
 
     @Test
