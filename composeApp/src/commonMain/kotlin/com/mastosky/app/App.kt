@@ -15,27 +15,30 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -43,16 +46,22 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -87,7 +96,7 @@ private val DarkPalette = darkColorScheme(
     onSurfaceVariant = Color(0xFFB6C7C0),
 )
 
-private enum class AppScreen { TIMELINE, SETTINGS, DETAIL }
+private enum class AppScreen { TIMELINE, SETTINGS, BOOKMARKS, DETAIL }
 
 private val AccountColorPalette = listOf(
     Color(0xFFB6445A),
@@ -101,20 +110,29 @@ private val AccountColorPalette = listOf(
 )
 private val PostUrlPattern = Regex("""https?://[^\s<>"']+|www\.[^\s<>"']+""", RegexOption.IGNORE_CASE)
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun App() {
     val controller = remember { FeedController() }
     val state by controller.state.collectAsState()
     val callbackUri by oauthCallback.collectAsState()
+    val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf(AppScreen.TIMELINE) }
     var showAddAccount by remember { mutableStateOf(false) }
     var accountToRemove by remember { mutableStateOf<SocialAccount?>(null) }
     var selectedPost by remember { mutableStateOf<TimelinePost?>(null) }
+    var pendingLink by remember { mutableStateOf<String?>(null) }
+    var detailReturnScreen by remember { mutableStateOf(AppScreen.TIMELINE) }
     val timeline = state.timeline
     val listState = rememberLazyListState()
+    val bookmarksListState = rememberLazyListState()
+    val bookmarkedPostKeys = remember(state.bookmarks) { state.bookmarks.mapTo(HashSet()) { it.post.bookmarkKey() } }
     val settledPostImages = remember { mutableStateMapOf<String, Boolean>() }
+    val bottomRefreshConnection = rememberBottomPullToRefreshConnection(
+        listState = listState,
+        isRefreshing = state.loading,
+        onRefresh = { scope.launch { controller.refresh() } },
+    )
     val firstUnreadIndex = timeline.resumeIndex()
     val firstUnreadListIndex = firstUnreadIndex?.plus(if (state.olderCursors.isEmpty()) 0 else 1)
     val showUnreadJump by remember(listState, firstUnreadListIndex, screen) {
@@ -132,12 +150,12 @@ fun App() {
     }
     val closeDetail = {
         selectedPost = null
-        screen = AppScreen.TIMELINE
+        screen = detailReturnScreen
     }
     PlatformBackHandler(enabled = true) {
         when (screen) {
             AppScreen.DETAIL -> closeDetail()
-            AppScreen.SETTINGS -> screen = AppScreen.TIMELINE
+            AppScreen.SETTINGS, AppScreen.BOOKMARKS -> screen = AppScreen.TIMELINE
             AppScreen.TIMELINE -> scope.launch { controller.refresh() }
         }
     }
@@ -150,7 +168,7 @@ fun App() {
             updateOAuthCallback(null)
         }
     }
-    LaunchedEffect(listState, state.posts, screen) {
+    LaunchedEffect(listState, state.posts, screen, state.preferences.hideImages) {
         if (screen != AppScreen.TIMELINE) return@LaunchedEffect
         if (state.posts.isNotEmpty() && !positionedAtResume) {
             firstUnreadListIndex?.let { listState.scrollToItem(it) }
@@ -170,7 +188,8 @@ fun App() {
             if (isScrolling) pendingReadKeys += previousVisibleKeys - visibleKeys
             val readyToMark = pendingReadKeys.filter { key ->
                 key !in visibleKeys && currentPosts[key]?.let { post ->
-                    post.images.isEmpty() || postImageReadinessKey(post) in loadedImageKeys
+                    state.preferences.hideImages || post.images.isEmpty() ||
+                        postImageReadinessKey(post) in loadedImageKeys
                 } == true
             }
             readyToMark.mapNotNull(currentPosts::get).forEach { post ->
@@ -186,30 +205,53 @@ fun App() {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             if (screen == AppScreen.DETAIL) {
                 selectedPost?.let { post ->
-                    PostThreadScreen(post, controller, closeDetail)
+                    PostThreadScreen(
+                        post = post,
+                        controller = controller,
+                        preferences = state.preferences,
+                        isBookmarked = post.bookmarkKey() in bookmarkedPostKeys,
+                        onBookmarkClick = { controller.toggleBookmark(post) },
+                        onRequestLinkConfirmation = { pendingLink = it },
+                        onBack = closeDetail,
+                    )
                 }
             } else {
                 Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Row {
-                        if (screen == AppScreen.SETTINGS) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (screen != AppScreen.TIMELINE) {
                             IconButton(onClick = { screen = AppScreen.TIMELINE }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to timeline")
                             }
                         }
                         Column(Modifier.padding(top = 6.dp)) {
-                            Text(if (screen == AppScreen.TIMELINE) "MastoSky" else "Settings", style = MaterialTheme.typography.headlineMedium)
+                            Text(
+                                when (screen) {
+                                    AppScreen.TIMELINE -> "MastoSky"
+                                    AppScreen.SETTINGS -> "Settings"
+                                    AppScreen.BOOKMARKS -> "Bookmarks"
+                                    AppScreen.DETAIL -> "Post details"
+                                },
+                                style = MaterialTheme.typography.headlineMedium,
+                            )
                             if (screen == AppScreen.TIMELINE) {
                                 Text("One timeline · oldest to newest", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
-                    if (screen == AppScreen.TIMELINE) {
-                        IconButton(onClick = { screen = AppScreen.SETTINGS }) {
-                            Icon(Icons.Outlined.Settings, contentDescription = "Settings")
+                    when (screen) {
+                        AppScreen.TIMELINE -> Row {
+                            IconButton(onClick = { screen = AppScreen.BOOKMARKS }) {
+                                Icon(Icons.Outlined.BookmarkBorder, contentDescription = "Bookmarks")
+                            }
+                            IconButton(onClick = { screen = AppScreen.SETTINGS }) {
+                                Icon(Icons.Outlined.Settings, contentDescription = "Settings")
+                            }
                         }
-                    } else {
-                        Button(onClick = { showAddAccount = true }, enabled = !state.loading) { Text("Add account") }
+                        AppScreen.SETTINGS -> Button(onClick = { showAddAccount = true }, enabled = !state.loading) {
+                            Text("Add account")
+                        }
+                        AppScreen.BOOKMARKS, AppScreen.DETAIL -> Unit
                     }
                 }
                 state.error?.let {
@@ -218,52 +260,62 @@ fun App() {
                 }
                 Spacer(Modifier.height(8.dp))
                 when (screen) {
-                    AppScreen.TIMELINE -> Box(Modifier.fillMaxWidth().weight(1f)) {
-                        PullToRefreshBox(
-                            isRefreshing = state.loading,
-                            onRefresh = { scope.launch { controller.refresh() } },
+                    AppScreen.TIMELINE -> Box(
+                        Modifier.fillMaxWidth().weight(1f).nestedScroll(bottomRefreshConnection),
+                    ) {
+                        LazyColumn(
+                            state = listState,
                             modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            LazyColumn(
-                                state = listState,
-                                modifier = Modifier.fillMaxSize(),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                if (state.olderCursors.isNotEmpty()) {
-                                    item("load-older") {
-                                        TextButton(
-                                            enabled = !state.loading,
-                                            onClick = { scope.launch { controller.loadOlder() } },
-                                        ) {
-                                            Text(if (state.loadingOlder) "Loading older posts…" else "Load older posts")
-                                        }
+                            if (state.olderCursors.isNotEmpty()) {
+                                item("load-older") {
+                                    TextButton(
+                                        enabled = !state.loading,
+                                        onClick = { scope.launch { controller.loadOlder() } },
+                                    ) {
+                                        Text(if (state.loadingOlder) "Loading older posts…" else "Load older posts")
                                     }
                                 }
-                                if (timeline.posts.isEmpty()) {
-                                    item("empty") {
-                                        Text(
-                                            when {
-                                                state.loading -> "Syncing accounts…"
-                                                state.accounts.isEmpty() -> "Add an account in Settings to load your timeline."
-                                                state.olderCursors.isNotEmpty() -> "No unread posts on this page. Load older posts to continue."
-                                                else -> "Inbox 0 · no unread posts from the last 45 days."
-                                            },
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(vertical = 16.dp),
-                                        )
-                                    }
-                                }
-                                items(timeline.posts, key = { post -> postKey(post) }) { post ->
-                                    PostCard(
-                                        post = post,
-                                        accountColor = accountColors[post.accountId] ?: MaterialTheme.colorScheme.primary,
-                                        onImagesSettled = { settledPostImages[postImageReadinessKey(post)] = true },
-                                        onClick = {
-                                            selectedPost = post
-                                            screen = AppScreen.DETAIL
+                            }
+                            if (timeline.posts.isEmpty()) {
+                                item("empty") {
+                                    Text(
+                                        when {
+                                            state.loading -> "Syncing accounts…"
+                                            state.accounts.isEmpty() -> "Add an account in Settings to load your timeline."
+                                            state.olderCursors.isNotEmpty() -> "No unread posts on this page. Load older posts to continue."
+                                            else -> "Inbox 0 · no unread posts from the last 45 days."
                                         },
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 16.dp),
                                     )
                                 }
+                            }
+                            items(timeline.posts, key = { post -> postKey(post) }) { post ->
+                                PostCard(
+                                    post = post,
+                                    accountColor = accountColors[post.accountId] ?: MaterialTheme.colorScheme.primary,
+                                    isBookmarked = post.bookmarkKey() in bookmarkedPostKeys,
+                                    hideImages = state.preferences.hideImages,
+                                    hideHashtags = state.preferences.hideHashtags,
+                                    confirmLinkOpening = state.preferences.confirmLinkOpening,
+                                    onBookmarkClick = { controller.toggleBookmark(post) },
+                                    onRequestLinkConfirmation = { pendingLink = it },
+                                    onImagesSettled = { settledPostImages[postImageReadinessKey(post)] = true },
+                                    onClick = {
+                                        detailReturnScreen = AppScreen.TIMELINE
+                                        selectedPost = post
+                                        screen = AppScreen.DETAIL
+                                    },
+                                )
+                            }
+                            item("refresh-hint") {
+                                Text(
+                                    if (state.loading && !state.loadingOlder) "Refreshing…" else "Pull up from the bottom to refresh",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                                )
                             }
                         }
                         if (showUnreadJump) {
@@ -277,24 +329,96 @@ fun App() {
                             }
                         }
                     }
-                    AppScreen.SETTINGS -> {
+                    AppScreen.SETTINGS -> LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        item("pref-show-reposts") {
+                            PreferenceToggle(
+                                title = "Show reposts",
+                                description = "Include reposts in the timeline.",
+                                checked = state.preferences.showReposts,
+                                onCheckedChange = {
+                                    controller.updatePreferences(state.preferences.copy(showReposts = it))
+                                },
+                            )
+                        }
+                        item("pref-hide-hashtags") {
+                            PreferenceToggle(
+                                title = "Hide hashtags",
+                                description = "Remove hashtag tokens from post text.",
+                                checked = state.preferences.hideHashtags,
+                                onCheckedChange = {
+                                    controller.updatePreferences(state.preferences.copy(hideHashtags = it))
+                                },
+                            )
+                        }
+                        item("pref-hide-images") {
+                            PreferenceToggle(
+                                title = "Hide images",
+                                description = "Do not load or display post images.",
+                                checked = state.preferences.hideImages,
+                                onCheckedChange = {
+                                    controller.updatePreferences(state.preferences.copy(hideImages = it))
+                                },
+                            )
+                        }
+                        item("pref-confirm-links") {
+                            PreferenceToggle(
+                                title = "Confirm before opening links",
+                                description = "Ask before opening a post link in another app.",
+                                checked = state.preferences.confirmLinkOpening,
+                                onCheckedChange = {
+                                    controller.updatePreferences(state.preferences.copy(confirmLinkOpening = it))
+                                },
+                            )
+                        }
+                        item("accounts-header") {
+                            Text("Accounts", style = MaterialTheme.typography.titleMedium)
+                        }
                         if (state.accounts.isEmpty()) {
-                            Text("No accounts connected. Add a Mastodon or Bluesky account to get started.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxWidth().weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                items(state.accounts, key = { it.id }) { account ->
-                                    AccountSettingsCard(
-                                        account = account,
-                                        accountColor = accountColors[account.id] ?: MaterialTheme.colorScheme.primary,
-                                        enabled = !state.loading,
-                                        onRenew = { scope.launch { controller.renewAccount(account) } },
-                                        onRemove = { accountToRemove = account },
-                                    )
-                                }
+                            item("empty-accounts") {
+                                Text("No accounts connected. Add a Mastodon or Bluesky account to get started.")
                             }
+                        } else {
+                            items(state.accounts, key = { it.id }) { account ->
+                                AccountSettingsCard(
+                                    account = account,
+                                    accountColor = accountColors[account.id] ?: MaterialTheme.colorScheme.primary,
+                                    enabled = !state.loading,
+                                    onRenew = { scope.launch { controller.renewAccount(account) } },
+                                    onRemove = { accountToRemove = account },
+                                )
+                            }
+                        }
+                    }
+                    AppScreen.BOOKMARKS -> LazyColumn(
+                        state = bookmarksListState,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (state.bookmarks.isEmpty()) {
+                            item("empty-bookmarks") {
+                                Text("No bookmarked posts yet.")
+                            }
+                        }
+                        items(state.bookmarks, key = { "bookmark:${it.post.bookmarkKey()}" }) { bookmark ->
+                            val post = bookmark.post
+                            PostCard(
+                                post = post,
+                                accountColor = accountColors[post.accountId] ?: MaterialTheme.colorScheme.primary,
+                                isBookmarked = true,
+                                hideImages = state.preferences.hideImages,
+                                hideHashtags = state.preferences.hideHashtags,
+                                confirmLinkOpening = state.preferences.confirmLinkOpening,
+                                onBookmarkClick = { controller.toggleBookmark(post) },
+                                onRequestLinkConfirmation = { pendingLink = it },
+                                onClick = {
+                                    detailReturnScreen = AppScreen.BOOKMARKS
+                                    selectedPost = post
+                                    screen = AppScreen.DETAIL
+                                },
+                            )
                         }
                     }
                     AppScreen.DETAIL -> Unit
@@ -337,7 +461,83 @@ fun App() {
             dismissButton = { TextButton(enabled = !state.loading, onClick = { accountToRemove = null }) { Text("Cancel") } },
         )
     }
+    pendingLink?.let { url ->
+        AlertDialog(
+            onDismissRequest = { pendingLink = null },
+            title = { Text("Open link?") },
+            text = { Text(url) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingLink = null
+                    uriHandler.openUri(url)
+                }) { Text("Open") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingLink = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
 
+@Composable
+private fun rememberBottomPullToRefreshConnection(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+): NestedScrollConnection {
+    val refreshingState = rememberUpdatedState(isRefreshing)
+    val refreshAction = rememberUpdatedState(onRefresh)
+    val thresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
+    return remember(listState, thresholdPx) {
+        object : NestedScrollConnection {
+            private var pullDistancePx = 0f
+
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y > 0f) pullDistancePx = 0f
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                val atBottom = listState.layoutInfo.totalItemsCount > 0 && !listState.canScrollForward
+                if (source == NestedScrollSource.UserInput && atBottom && available.y < 0f &&
+                    !refreshingState.value
+                ) {
+                    pullDistancePx += -available.y
+                    if (pullDistancePx >= thresholdPx) {
+                        pullDistancePx = 0f
+                        refreshAction.value()
+                    }
+                } else {
+                    pullDistancePx = 0f
+                }
+                return Offset.Zero
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreferenceToggle(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
 }
 
 @Composable
@@ -433,7 +633,13 @@ private fun AddAccountDialog(
 private fun PostCard(
     post: TimelinePost,
     accountColor: Color,
-    onImagesSettled: () -> Unit,
+    isBookmarked: Boolean,
+    hideImages: Boolean,
+    hideHashtags: Boolean,
+    confirmLinkOpening: Boolean,
+    onBookmarkClick: () -> Unit,
+    onRequestLinkConfirmation: (String) -> Unit,
+    onImagesSettled: () -> Unit = {},
     onClick: () -> Unit,
 ) {
     Card(
@@ -447,10 +653,26 @@ private fun PostCard(
             },
     ) {
         Column(Modifier.padding(14.dp)) {
-            Text(post.author, style = MaterialTheme.typography.titleSmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(post.author, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                if (post.isRepost) {
+                    Icon(
+                        Icons.Outlined.Repeat,
+                        contentDescription = post.repostedBy?.let { "Reposted by $it" } ?: "Reposted",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                IconButton(onClick = onBookmarkClick) {
+                    Icon(
+                        if (isBookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                        contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark post",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             Spacer(Modifier.height(4.dp))
-            PostText(post.text)
-            PostImages(post, showAltText = false, onImagesSettled = onImagesSettled)
+            PostText(post.text, hideHashtags, confirmLinkOpening, onRequestLinkConfirmation)
+            PostImages(post, showAltText = false, hideImages = hideImages, onImagesSettled = onImagesSettled)
             Spacer(Modifier.height(6.dp))
             Text(
                 runCatching { Instant.fromEpochMilliseconds(post.createdAtEpochMillis).toString() }.getOrDefault(""),
@@ -465,8 +687,17 @@ private fun PostCard(
 private fun PostImages(
     post: TimelinePost,
     showAltText: Boolean,
+    hideImages: Boolean,
     onImagesSettled: () -> Unit = {},
 ) {
+    if (hideImages) {
+        if (showAltText) {
+            post.images.map { it.altText }.filter { it.isNotBlank() }.forEach { altText ->
+                Text(altText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        return
+    }
     val settledIndices = remember(post.images) { mutableSetOf<Int>() }
     post.images.forEachIndexed { index, image ->
         Spacer(Modifier.height(8.dp))
@@ -493,37 +724,52 @@ private fun PostImages(
 }
 
 @Composable
-private fun PostText(text: String) {
+private fun PostText(
+    text: String,
+    hideHashtags: Boolean,
+    confirmLinkOpening: Boolean,
+    onRequestLinkConfirmation: (String) -> Unit,
+) {
+    val visibleText = remember(text, hideHashtags) {
+        if (hideHashtags) hideHashtagsFromText(text) else text
+    }
     val linkColor = MaterialTheme.colorScheme.primary
-    val annotated = remember(text, linkColor) {
+    val annotated = remember(visibleText, linkColor, confirmLinkOpening, onRequestLinkConfirmation) {
         buildAnnotatedString {
             var cursor = 0
-            PostUrlPattern.findAll(text).forEach { match ->
+            PostUrlPattern.findAll(visibleText).forEach { match ->
                 val punctuation = match.value.takeLastWhile { it in ".,!?;:)]}" }
                 val url = match.value.dropLast(punctuation.length)
-                append(text.substring(cursor, match.range.first))
+                append(visibleText.substring(cursor, match.range.first))
                 if (url.isNotEmpty()) {
                     val target = if (url.startsWith("www.", ignoreCase = true)) "https://$url" else url
-                    withLink(
-                        LinkAnnotation.Url(
-                            target,
-                            TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)),
-                        ),
-                    ) {
-                        append(url)
+                    val styles = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                    val link = if (confirmLinkOpening) {
+                        LinkAnnotation.Url(target, styles) { onRequestLinkConfirmation(target) }
+                    } else {
+                        LinkAnnotation.Url(target, styles)
                     }
+                    withLink(link) { append(url) }
                 }
                 append(punctuation)
                 cursor = match.range.last + 1
             }
-            append(text.substring(cursor))
+            append(visibleText.substring(cursor))
         }
     }
     Text(text = annotated, style = MaterialTheme.typography.bodyLarge)
 }
 
 @Composable
-private fun PostThreadScreen(post: TimelinePost, controller: FeedController, onBack: () -> Unit) {
+private fun PostThreadScreen(
+    post: TimelinePost,
+    controller: FeedController,
+    preferences: AppPreferences,
+    isBookmarked: Boolean,
+    onBookmarkClick: () -> Unit,
+    onRequestLinkConfirmation: (String) -> Unit,
+    onBack: () -> Unit,
+) {
     var comments by remember(post.accountId, post.id) { mutableStateOf<List<TimelineComment>>(emptyList()) }
     var loading by remember(post.accountId, post.id) { mutableStateOf(true) }
     var error by remember(post.accountId, post.id) { mutableStateOf<String?>(null) }
@@ -543,9 +789,16 @@ private fun PostThreadScreen(post: TimelinePost, controller: FeedController, onB
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to timeline")
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             Text("Post details", style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = onBookmarkClick) {
+                Icon(
+                    if (isBookmarked) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                    contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark post",
+                )
+            }
         }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -556,8 +809,8 @@ private fun PostThreadScreen(post: TimelinePost, controller: FeedController, onB
                 Column {
                     Text(post.author, style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
-                    PostText(post.text)
-                    PostImages(post, showAltText = true)
+                    PostText(post.text, preferences.hideHashtags, preferences.confirmLinkOpening, onRequestLinkConfirmation)
+                    PostImages(post, showAltText = true, hideImages = preferences.hideImages)
                     Spacer(Modifier.height(8.dp))
                     Text(
                         runCatching { Instant.fromEpochMilliseconds(post.createdAtEpochMillis).toString() }.getOrDefault(""),
@@ -593,7 +846,12 @@ private fun PostThreadScreen(post: TimelinePost, controller: FeedController, onB
                         Column(Modifier.padding(12.dp)) {
                             Text(comment.author, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                             Spacer(Modifier.height(4.dp))
-                            PostText(comment.text)
+                            PostText(
+                                comment.text,
+                                preferences.hideHashtags,
+                                preferences.confirmLinkOpening,
+                                onRequestLinkConfirmation,
+                            )
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 runCatching { Instant.fromEpochMilliseconds(comment.createdAtEpochMillis).toString() }.getOrDefault(""),

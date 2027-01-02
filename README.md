@@ -14,16 +14,18 @@ MastoSky is a read-only client for Mastodon and Bluesky. It brings posts from th
 - Read posts are hidden, so the inbox can become empty.
 - Matching Mastodon status URLs or Bluesky AT Protocol URIs returned by multiple accounts are grouped. Matching is provider-specific and depends on the canonical identifier returned by the provider.
 - Account-colored cards, inline images, clickable links, and a full-screen post details view with comments and image alt text.
+- Repost markers with a setting to hide reposts, plus per-post bookmarks collected newest-saved first.
+- Settings to hide hashtags and images or require confirmation before opening links.
 - Light and dark appearance follows the phone's system setting.
 
 ## How it works
 
 1. On sync, MastoSky requests one page of up to 40 items from each connected account's provider timeline.
 2. It combines fetched posts, excludes replies and posts older than 45 days, and shows unread posts oldest first.
-3. As you scroll, a post is marked read only after it has fully left the screen and its image requests have settled. A grouped post marks each account source as read.
-4. Read posts disappear from the timeline. If more provider pages are available within the 45-day window, use **Load older posts** at the top to fetch up to three more pages per account. Refreshing can add newer unread posts.
+3. As you scroll, a post is marked read only after it has fully left the screen and its image requests have settled. When images are hidden, image loading does not block read tracking. A grouped post marks each account source as read.
+4. Read posts disappear from the timeline. If more provider pages are available within the 45-day window, use **Load older posts** at the top to fetch up to three more pages per account. Pull up from the bottom of the timeline to refresh.
 
-The timeline only contains posts returned by pages it has fetched. **Inbox 0** means no unread posts remain in the available recent pages; it is not a promise that every post the provider has ever stored was fetched. Read markers are pruned when their post is older than 45 days, measured from the post's creation time.
+The timeline only contains posts returned by pages it has fetched. **Inbox 0** means no unread posts remain in the available recent pages; it is not a promise that every post the provider has ever stored was fetched. Read markers are pruned when their timeline event is older than 45 days.
 
 ## Installation
 
@@ -35,9 +37,9 @@ There is no public APK release listed for this repository. Android users can bui
 2. Choose **Mastodon** or **Bluesky** in the **Connect account** dialog.
 3. For Mastodon, enter your HTTPS instance domain and select **Continue to sign in**. Approve access in the browser; MastoSky returns to the timeline after sign-in.
 4. For Bluesky, enter your handle and an app password, then select **Connect**. Create an app password in [Bluesky settings](https://bsky.app/settings/app-passwords); do not enter your main account password.
-5. Return to the timeline. Pull down from the top to refresh.
+5. Return to the timeline. Pull up from the bottom to refresh.
 
-In Settings, **Check login** verifies a Mastodon account, **Renew login** renews a Bluesky session, and **Remove account** removes an account from this device.
+Use the bookmark button beside Settings to browse saved posts, newest saved first. Settings also include controls for reposts, hashtags, images, and link-opening confirmation. **Check login** verifies a Mastodon account, **Renew login** renews a Bluesky session, and **Remove account** removes an account from this device.
 
 ## Platform support
 
@@ -50,7 +52,7 @@ In Settings, **Check login** verifies a Mastodon account, **Renew login** renews
 
 MastoSky is for reading, not interacting. It has no compose, reply, like, repost, or discovery controls. Replies can still be read in the post details view, which loads the provider's conversation or thread.
 
-MastoSky requests Mastodon's home timeline and Bluesky's following timeline rather than a discovery feed. Mastodon boosts are a current limitation: the app does not unwrap the API's nested `reblog` object, so a boost may not display the original post content correctly. The timeline also depends on the pages and history the providers return; it does not guarantee a complete archive.
+MastoSky requests Mastodon's home timeline and Bluesky's following timeline rather than a discovery feed. Reposts from both providers are shown by default and can be hidden in Settings. The timeline depends on the pages and history the providers return; it does not guarantee a complete archive.
 
 ## Privacy and authentication
 
@@ -58,7 +60,7 @@ MastoSky sends API requests to the Mastodon instance you enter and to Bluesky's 
 
 - **Mastodon:** MastoSky registers an OAuth client at the selected instance and requests the `read` scope. Sign-in opens the instance in the system browser and uses state validation and PKCE with the `mastosky://oauth` callback. **Check login** verifies the saved token; Mastodon access tokens do not use a standard refresh-token flow. To reauthorize, use **Add account** again.
 - **Bluesky:** The app password is used to create a Bluesky session. MastoSky stores the returned access and refresh tokens, renews an expired access token during timeline fetch, and retries that fetch. **Renew login** requests a session renewal manually. The read-only interface does not make the Bluesky session a provider-enforced read-only token.
-- **Local data:** Android stores account details, tokens, pending OAuth state, and read history in AndroidX EncryptedSharedPreferences backed by Android Keystore; Android backup is disabled. iOS uses Keychain. Read history is stored per account and post. Removing an account deletes its local credentials and read history even if provider sign-out fails; MastoSky reports that failure.
+- **Local data:** Android stores account details, tokens, pending OAuth state, read history, preferences, and bookmarks in AndroidX EncryptedSharedPreferences backed by Android Keystore; Android backup is disabled. iOS uses Keychain. Read history is stored per account and post. Removing an account deletes its local credentials and read history even if provider sign-out fails; MastoSky reports that failure.
 
 ## Development
 

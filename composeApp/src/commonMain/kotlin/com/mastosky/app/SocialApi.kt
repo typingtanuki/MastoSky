@@ -301,9 +301,15 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
             pageCount++
 
             val oldestPost = feed.mapNotNull { item ->
-                val post = item.jsonObject["post"]?.jsonObject ?: return@mapNotNull null
+                val entry = item.jsonObject
+                val post = entry["post"]?.jsonObject ?: return@mapNotNull null
                 val record = post["record"]?.jsonObject
-                (record?.string("createdAt") ?: post.string("indexedAt"))?.toEpochMillis()
+                val reason = entry["reason"] as? JsonObject
+                val repostedAt = reason
+                    ?.takeIf { it.string("\$type") == "app.bsky.feed.defs#reasonRepost" }
+                    ?.string("indexedAt")
+                    ?.toEpochMillis()
+                repostedAt ?: (record?.string("createdAt") ?: post.string("indexedAt"))?.toEpochMillis()
             }.minOrNull()
             if (oldestPost != null && oldestPost < cutoffEpochMillis) {
                 nextCursor = null
@@ -430,36 +436,53 @@ class SocialApi(private val client: HttpClient = createSocialHttpClient()) {
 
 internal fun JsonElement.toMastodonPost(account: SocialAccount): TimelinePost? {
     val status = jsonObject
-    if (status["in_reply_to_id"]?.jsonPrimitive?.contentOrNull != null) return null
+    val reblog = status["reblog"] as? JsonObject
+    val contentStatus = reblog ?: status
+    if (status["in_reply_to_id"]?.jsonPrimitive?.contentOrNull != null ||
+        contentStatus["in_reply_to_id"]?.jsonPrimitive?.contentOrNull != null
+    ) return null
     val id = status.string("id") ?: return null
     val createdAt = status.string("created_at")?.toEpochMillis() ?: return null
-    val author = status["account"]?.jsonObject?.string("acct") ?: account.handle
-    val images = status["media_attachments"]?.jsonArray.orEmpty().mapNotNull { attachment ->
+    val author = contentStatus["account"]?.jsonObject?.string("acct") ?: account.handle
+    val repostedBy = if (reblog == null) null else status["account"]?.jsonObject?.string("acct")?.let { "@$it" }
+    val images = contentStatus["media_attachments"]?.jsonArray.orEmpty().mapNotNull { attachment ->
         val image = attachment.jsonObject
         if (image.string("type") != "image") return@mapNotNull null
         val url = image.string("url")?.takeIf { it.startsWith("https://", ignoreCase = true) }
             ?: return@mapNotNull null
         TimelineImage(url, image.string("description").orEmpty())
     }
+    val originalId = contentStatus.string("id") ?: id
     return TimelinePost(
         id = id,
         accountId = account.id,
         accountName = "Mastodon · ${account.handle}",
         service = SocialService.MASTODON,
         author = "@$author",
-        text = status.string("content").orEmpty().htmlToText(),
+        text = contentStatus.string("content").orEmpty().htmlToText(),
         createdAtEpochMillis = createdAt,
-        canonicalId = status.string("url") ?: "mastodon:${account.baseUrl}:$id",
+        canonicalId = contentStatus.string("url") ?: "mastodon:${account.baseUrl}:$originalId",
+        isRepost = reblog != null,
+        repostedBy = repostedBy,
         images = images,
     )
 }
 
 internal fun JsonElement.toBlueskyPost(account: SocialAccount): TimelinePost? {
-    val post = jsonObject["post"]?.jsonObject ?: return null
+    val entry = jsonObject
+    val post = entry["post"]?.jsonObject ?: return null
     val record = post["record"]?.jsonObject ?: return null
     if (record["reply"] != null && record["reply"] != JsonNull) return null
     val id = post.string("uri") ?: return null
-    val createdAt = (record.string("createdAt") ?: post.string("indexedAt"))?.toEpochMillis() ?: return null
+    val reason = entry["reason"] as? JsonObject
+    val isRepost = reason?.string("\$type") == "app.bsky.feed.defs#reasonRepost"
+    val repostedBy = if (isRepost) reason?.get("by")?.jsonObject?.string("handle")?.let { "@$it" } else null
+    val postCreatedAt = (record.string("createdAt") ?: post.string("indexedAt"))?.toEpochMillis() ?: return null
+    val createdAt = if (isRepost) {
+        reason?.string("indexedAt")?.toEpochMillis() ?: postCreatedAt
+    } else {
+        postCreatedAt
+    }
     val author = post["author"]?.jsonObject?.string("handle") ?: account.handle
     val embed = post["embed"]?.jsonObject ?: record["embed"]?.jsonObject
     val imageItems = embed?.get("images")?.jsonArray
@@ -485,6 +508,8 @@ internal fun JsonElement.toBlueskyPost(account: SocialAccount): TimelinePost? {
         text = record.string("text").orEmpty(),
         createdAtEpochMillis = createdAt,
         canonicalId = "atproto:$id",
+        isRepost = isRepost,
+        repostedBy = repostedBy,
         images = allImages,
     )
 }

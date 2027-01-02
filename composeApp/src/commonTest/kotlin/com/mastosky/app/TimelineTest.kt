@@ -1,5 +1,8 @@
 package com.mastosky.app
 
+import kotlinx.datetime.Instant
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -83,6 +86,76 @@ class TimelineTest {
             """{"post":{"uri":"at://did/post/nested","indexedAt":"2025-01-01T00:00:00Z","record":{"text":"nested photo","createdAt":"2025-01-01T00:00:00Z","embed":{"images":[{"url":"https://cdn.example/nested.jpg","alt":"Nested image"}]}}}}""",
         ).toBlueskyPost(account)
         assertEquals(listOf(TimelineImage("https://cdn.example/nested.jpg", "Nested image")), nestedImage?.images)
+    }
+
+    @Test
+    fun parsesMastodonBoostContentAndReposter() {
+        val boost = Json.parseToJsonElement(
+            """{"id":"boost-1","created_at":"2025-05-01T00:00:00Z","account":{"acct":"booster"},"reblog":{"id":"original-1","url":"https://social.example/original-1","created_at":"2025-04-30T00:00:00Z","account":{"acct":"writer"},"content":"Original post","media_attachments":[]}}""",
+        ).toMastodonPost(account(SocialService.MASTODON))
+
+        assertEquals("Original post", boost?.text)
+        assertEquals("@writer", boost?.author)
+        assertEquals("@booster", boost?.repostedBy)
+        assertEquals(true, boost?.isRepost)
+        assertEquals("https://social.example/original-1", boost?.canonicalId)
+
+        val boostedReply = Json.parseToJsonElement(
+            """{"id":"boost-reply","created_at":"2025-05-01T00:00:00Z","account":{"acct":"booster"},"reblog":{"id":"reply","in_reply_to_id":"root","account":{"acct":"writer"},"content":"Reply"}}""",
+        )
+        assertNull(boostedReply.toMastodonPost(account(SocialService.MASTODON)))
+    }
+
+    @Test
+    fun parsesBlueskyRepostReasonAndUsesRepostTime() {
+        val repost = Json.parseToJsonElement(
+            """{"post":{"uri":"at://did:plc:writer/app.bsky.feed.post/original","indexedAt":"2024-10-01T00:00:00Z","author":{"handle":"writer.bsky.social"},"record":{"text":"Original post","createdAt":"2024-10-01T00:00:00Z"}},"reason":{"${'$'}type":"app.bsky.feed.defs#reasonRepost","by":{"handle":"booster.bsky.social"},"indexedAt":"2025-05-01T00:00:00Z"}}""",
+        ).toBlueskyPost(account(SocialService.BLUESKY))
+
+        assertEquals(true, repost?.isRepost)
+        assertEquals("@booster.bsky.social", repost?.repostedBy)
+        assertEquals(
+            Instant.parse("2025-05-01T00:00:00Z").toEpochMilliseconds(),
+            repost?.createdAtEpochMillis,
+        )
+    }
+
+    @Test
+    fun hidesRepostsButKeepsDuplicatesAlsoSeenAsOriginalPosts() {
+        val original = post("original", "account-a", 200).copy(canonicalId = "same-post")
+        val repost = post("repost", "account-b", 300).copy(
+            canonicalId = "same-post",
+            isRepost = true,
+            repostedBy = "@booster",
+        )
+
+        val onlyRepost = TimelineState(listOf(repost), emptySet(), nowEpochMillis = 10_000, showReposts = false)
+        val duplicateWithOriginal = TimelineState(
+            listOf(repost, original),
+            emptySet(),
+            nowEpochMillis = 10_000,
+            showReposts = false,
+        )
+
+        assertEquals(emptyList(), onlyRepost.posts)
+        assertEquals(1, duplicateWithOriginal.posts.size)
+        assertEquals(false, duplicateWithOriginal.posts.single().isRepost)
+        assertEquals(2, duplicateWithOriginal.posts.single().sources.size)
+    }
+
+    @Test
+    fun bookmarkedPostSnapshotsRoundTrip() {
+        val bookmark = BookmarkedPost(post("saved", "account-a", 1234).copy(isRepost = true), 5678)
+
+        assertEquals(bookmark, Json.decodeFromString<BookmarkedPost>(Json.encodeToString(bookmark)))
+    }
+
+    @Test
+    fun hashtagHidingLeavesUrlFragmentsIntact() {
+        assertEquals(
+            "Read, then https://example.test/#fragment",
+            hideHashtagsFromText("Read #wellness, then https://example.test/#fragment"),
+        )
     }
 
     @Test

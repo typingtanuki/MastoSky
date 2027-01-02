@@ -2,12 +2,14 @@ package com.mastosky.app
 
 import kotlinx.datetime.Clock
 
+@kotlinx.serialization.Serializable
 data class PostSource(
     val accountId: String,
     val postId: String,
     val createdAtEpochMillis: Long,
 )
 
+@kotlinx.serialization.Serializable
 data class TimelineImage(val url: String, val altText: String)
 
 data class TimelineComment(
@@ -18,6 +20,7 @@ data class TimelineComment(
 )
 
 /** A rendered post may represent the same status returned by several accounts. */
+@kotlinx.serialization.Serializable
 data class TimelinePost(
     val id: String,
     val accountId: String,
@@ -27,9 +30,17 @@ data class TimelinePost(
     val text: String,
     val createdAtEpochMillis: Long,
     val canonicalId: String? = null,
+    val isRepost: Boolean = false,
+    val repostedBy: String? = null,
     val images: List<TimelineImage> = emptyList(),
     val sources: List<PostSource> = listOf(PostSource(accountId, id, createdAtEpochMillis)),
-)
+) {
+    fun bookmarkKey(): String =
+        canonicalId?.let { "${service.name}:$it" } ?: "${service.name}:$accountId:$id"
+}
+
+@kotlinx.serialization.Serializable
+data class BookmarkedPost(val post: TimelinePost, val bookmarkedAtEpochMillis: Long)
 
 @kotlinx.serialization.Serializable
 data class ReadPost(
@@ -53,6 +64,7 @@ class TimelineState(
     private val sourcePosts: List<TimelinePost>,
     readPosts: Set<ReadPost>,
     private val nowEpochMillis: Long = Clock.System.now().toEpochMilliseconds(),
+    showReposts: Boolean = true,
 ) {
     private val cutoffEpochMillis = nowEpochMillis - READ_RETENTION_MILLIS
     val readPosts: Set<ReadPost> = readPosts.filter { it.createdAtEpochMillis >= cutoffEpochMillis }.toSet()
@@ -65,7 +77,9 @@ class TimelineState(
                 .thenBy { it.id },
         )
         .filter { post ->
-            post.createdAtEpochMillis >= cutoffEpochMillis && post.sources.any { it.key() !in readKeys }
+            (showReposts || !post.isRepost) &&
+                post.createdAtEpochMillis >= cutoffEpochMillis &&
+                post.sources.any { it.key() !in readKeys }
         }
 
     /** The oldest remaining unread post is the resume position. */
@@ -93,8 +107,20 @@ private fun mergeDuplicatePosts(posts: List<TimelinePost>): List<TimelinePost> {
         } else {
             val representative = if (post.createdAtEpochMillis > previous.createdAtEpochMillis) post else previous
             val sources = (previous.sources + post.sources).distinctBy { "${it.accountId}:${it.postId}" }
-            merged[key] = representative.copy(sources = sources)
+            merged[key] = representative.copy(
+                sources = sources,
+                isRepost = previous.isRepost && post.isRepost,
+                repostedBy = if (previous.isRepost && post.isRepost) representative.repostedBy else null,
+            )
         }
     }
     return merged.values.toList()
 }
+
+private val HashtagPattern = Regex("""(?m)(^|\s)#[\p{L}\p{M}\p{N}_]+""")
+
+internal fun hideHashtagsFromText(text: String): String =
+    HashtagPattern.replace(text) { it.groupValues[1] }
+        .replace(Regex("[ \\t]{2,}"), " ")
+        .replace(Regex("[ \\t]+([,.;!?])"), "$1")
+        .trim()

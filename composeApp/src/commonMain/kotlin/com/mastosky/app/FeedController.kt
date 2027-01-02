@@ -10,13 +10,15 @@ data class FeedUiState(
     val accounts: List<SocialAccount> = loadAccounts(),
     val posts: List<TimelinePost> = emptyList(),
     val readPosts: Set<ReadPost> = loadReadPosts(),
+    val bookmarks: List<BookmarkedPost> = loadBookmarkedPosts(),
+    val preferences: AppPreferences = loadAppPreferences(),
     val olderCursors: Map<String, String> = emptyMap(),
     val historyComplete: Set<String> = emptySet(),
     val loading: Boolean = false,
     val loadingOlder: Boolean = false,
     val error: String? = null,
 ) {
-    val timeline: TimelineState get() = TimelineState(posts, readPosts)
+    val timeline: TimelineState get() = TimelineState(posts, readPosts, showReposts = preferences.showReposts)
 }
 
 class FeedController(private val api: SocialApi = SocialApi()) {
@@ -115,6 +117,26 @@ class FeedController(private val api: SocialApi = SocialApi()) {
             loadingOlder = false,
             error = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"),
         )
+    }
+
+    fun updatePreferences(preferences: AppPreferences) {
+        if (preferences == _state.value.preferences) return
+        saveAppPreferences(preferences)
+        _state.value = _state.value.copy(preferences = preferences)
+    }
+
+    fun toggleBookmark(post: TimelinePost) {
+        val current = _state.value
+        val key = post.bookmarkKey()
+        val alreadyBookmarked = current.bookmarks.any { it.post.bookmarkKey() == key }
+        val bookmarks = if (alreadyBookmarked) {
+            current.bookmarks.filterNot { it.post.bookmarkKey() == key }
+        } else {
+            (listOf(BookmarkedPost(post, Clock.System.now().toEpochMilliseconds())) + current.bookmarks)
+                .sortedByDescending { it.bookmarkedAtEpochMillis }
+        }
+        saveBookmarkedPosts(bookmarks)
+        _state.value = current.copy(bookmarks = bookmarks)
     }
 
     suspend fun beginMastodonLogin(instance: String): String? {

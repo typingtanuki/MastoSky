@@ -11,6 +11,7 @@ import io.ktor.http.content.OutgoingContent
 import io.ktor.http.headersOf
 import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -165,6 +166,32 @@ class SocialApiTest {
 
             assertEquals("next-page", feed.nextCursor)
             assertEquals(1, timelineCalls)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun recentBlueskyRepostOfAnOldPostSurvivesTheAgeCutoff() = runTest {
+        val cutoff = Instant.parse("2025-01-01T00:00:00Z").toEpochMilliseconds()
+        val entry =
+            """{"post":{"uri":"at://did:plc:writer/app.bsky.feed.post/old","indexedAt":"2024-10-01T00:00:00Z","author":{"handle":"writer.bsky.social"},"record":{"text":"Original post","createdAt":"2024-10-01T00:00:00Z"}},"reason":{"${'$'}type":"app.bsky.feed.defs#reasonRepost","by":{"handle":"booster.bsky.social"},"indexedAt":"2025-01-02T00:00:00Z"}}"""
+        val client = HttpClient(MockEngine {
+            respond(
+                content = ByteReadChannel("""{"feed":[$entry]}"""),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "application/json"),
+            )
+        })
+        try {
+            val feed = SocialApi(client).fetchFeed(blueskyAccount(), cutoff)
+
+            assertEquals(1, feed.posts.size)
+            assertEquals(true, feed.posts.single().isRepost)
+            assertEquals(
+                Instant.parse("2025-01-02T00:00:00Z").toEpochMilliseconds(),
+                feed.posts.single().createdAtEpochMillis,
+            )
         } finally {
             client.close()
         }
